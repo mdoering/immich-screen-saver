@@ -23,3 +23,10 @@ struct CountryAtlasTests {
         #expect(CountryAtlas.shared.worldPolygons.count > 100)
     }
 }
+
+struct SaverUIResourcesTests {
+    @Test func resourceBundleIsFoundWithoutBundleModule() throws {
+        let url = try #require(SaverUIResources.url(forResource: "ne_110m_countries", withExtension: "geojson"))
+        #expect(url.path.contains(SaverUIResources.bundleName))
+    }
+}

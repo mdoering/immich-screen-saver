@@ -52,6 +52,8 @@ public struct MiniMapRenderer: Sendable {
     private func worldImage(latitude: Double, longitude: Double, pointSize: CGSize, scale: CGFloat) -> CGImage? {
         // Fit longitude -180...180 to the width, keep the aspect and centre the latitude crop vertically.
         let lat = Self.worldLatitudes
+        // No resource bundle, no outlines: omit the map rather than show an empty box.
+        guard !atlas.worldPolygons.isEmpty else { return nil }
         let frame = CGRect(
             x: -180, y: lat.lowerBound, width: 360, height: lat.upperBound - lat.lowerBound)
         let projection = Projection(frame: frame, size: pointSize, fit: .width)

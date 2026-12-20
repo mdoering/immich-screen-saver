@@ -81,19 +81,26 @@ public final class CountryAtlas: Sendable {
         }
     }
 
-    private struct Loaded: Sendable {
-        let countries: [Country]
-        let world: [[CGPoint]]
+    private struct State: Sendable {
+        var countries: [Country]?
+        var world: [[CGPoint]]?
     }
 
     public static let shared = CountryAtlas()
 
-    private let loaded = Mutex<Loaded?>(nil)
+    private let state = Mutex(State())
 
     public init() {}
 
     /// Outlines of all countries from the 110m file, for the world view.
-    public var worldPolygons: [[CGPoint]] { load().world }
+    public var worldPolygons: [[CGPoint]] {
+        state.withLock { state in
+            if let world = state.world { return world }
+            let world = Self.parse(resource: "ne_110m_countries").flatMap(\.polygons)
+            state.world = world
+            return world
+        }
+    }
 
     /// Photos taken on a shore can land a few km off the simplified 50m outline (Lisbon sits on the Tagus
     /// estuary, which the outline cuts as water). Points this close, in degrees, still count as inside.
@@ -102,7 +109,7 @@ public final class CountryAtlas: Sendable {
     /// The country from the 50m file that contains the point, or lies within `coastalTolerance` of it.
     /// Nil at sea.
     public func country(containingLatitude latitude: Double, longitude: Double) -> Country? {
-        let countries = load().countries
+        let countries = loadCountries()
         if let hit = countries.first(where: { $0.contains(latitude: latitude, longitude: longitude) }) {
             return hit
         }
@@ -116,25 +123,25 @@ public final class CountryAtlas: Sendable {
 
     /// All 50m countries whose bounding box intersects `rect` (longitude/latitude).
     func countries(intersecting rect: CGRect) -> [Country] {
-        load().countries.filter { $0.boundingBox.intersects(rect) }
+        loadCountries().filter { $0.boundingBox.intersects(rect) }
     }
 
-    private func load() -> Loaded {
-        loaded.withLock { state in
-            if let state { return state }
-            let value = Loaded(
-                countries: Self.parse(resource: "ne_50m_countries"),
-                world: Self.parse(resource: "ne_110m_countries").flatMap(\.polygons))
-            state = value
-            return value
+    /// The 50m file is parsed on first use only, independently of the world outlines.
+    private func loadCountries() -> [Country] {
+        state.withLock { state in
+            if let countries = state.countries { return countries }
+            let countries = Self.parse(resource: "ne_50m_countries")
+            state.countries = countries
+            return countries
         }
     }
 
     // MARK: Parsing
 
     private static func parse(resource: String) -> [Country] {
+        // Without the resource bundle the atlas is empty and the mini map is simply omitted.
         guard
-            let url = Bundle.module.url(forResource: resource, withExtension: "geojson"),
+            let url = SaverUIResources.url(forResource: resource, withExtension: "geojson"),
             let data = try? Data(contentsOf: url),
             let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
             let features = root["features"] as? [[String: Any]]
