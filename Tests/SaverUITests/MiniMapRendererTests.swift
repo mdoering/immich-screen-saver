@@ -54,4 +54,53 @@ struct MiniMapRendererTests {
             await renderer.image(latitude: 38.7223, longitude: -9.1393, level: .world, pointSize: size, scale: 2))
         #expect(pixels(country) != pixels(world))
     }
+
+    // MARK: Country frame
+
+    private let aspect = 120.0 / 80.0
+
+    private func frame(_ lat: Double, _ lon: Double) throws -> CGRect {
+        try #require(MiniMapRenderer().countryFrame(latitude: lat, longitude: lon, aspect: aspect))
+    }
+
+    @Test func lisbonFrameCoversMainlandOnly() throws {
+        let f = try frame(38.7223, -9.1393)
+        // Azores (lon below -25) and Madeira (below -16) are outside; the mainland is inside.
+        #expect(f.minX > -14 && f.maxX < -3)
+        #expect(f.minY > 36 && f.maxY < 43)
+        #expect(f.contains(CGPoint(x: -9.1393, y: 38.7223)))
+        #expect(f.contains(CGPoint(x: -7.0, y: 41.8)))
+    }
+
+    @Test func parisFrameCoversMetropolitanFranceOnly() throws {
+        let f = try frame(48.8566, 2.3522)
+        #expect(f.minX > -10)
+        #expect(f.contains(CGPoint(x: -4.5, y: 48.4)))
+        #expect(f.contains(CGPoint(x: 7.7, y: 48.6)))
+    }
+
+    @Test func tinyLandmassGetsFixedWindowAroundPoint() throws {
+        for (lat, lon) in [(35.8997, 14.5146), (49.6116, 6.1319)] {  // Malta, Luxembourg
+            let f = try frame(lat, lon)
+            #expect(abs(f.midX - lon) < 1e-9 && abs(f.midY - lat) < 1e-9)
+            // The 4 x 3 degree window is widened to the 3:2 image aspect (4.5 x 3); nothing else is added.
+            #expect(abs(f.width - 4.5) < 1e-9)
+            #expect(abs(f.height - 3) < 1e-9)
+            let square = try #require(MiniMapRenderer().countryFrame(latitude: lat, longitude: lon, aspect: 4.0 / 3.0))
+            #expect(abs(square.width - 4) < 1e-9 && abs(square.height - 3) < 1e-9)
+        }
+    }
+
+    @Test func frameKeepsImageAspect() throws {
+        for aspect in [1.5, 1.0, 0.5] {
+            for (lat, lon) in [(38.7223, -9.1393), (48.8566, 2.3522), (49.6116, 6.1319)] {
+                let f = try #require(MiniMapRenderer().countryFrame(latitude: lat, longitude: lon, aspect: aspect))
+                #expect(abs(f.width / f.height - aspect) < 1e-9)
+            }
+        }
+    }
+
+    @Test func seaPointHasNoCountryFrame() {
+        #expect(MiniMapRenderer().countryFrame(latitude: 30, longitude: -40, aspect: aspect) == nil)
+    }
 }

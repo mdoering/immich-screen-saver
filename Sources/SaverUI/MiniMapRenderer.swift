@@ -11,8 +11,10 @@ public struct MiniMapRenderer: Sendable {
 
     /// World view crop. Antarctica and the far north are left out.
     static let worldLatitudes: ClosedRange<Double> = -60...85
-    /// Country view: bounding box plus this fraction.
+    /// Country view: landmass bounding box plus this fraction.
     static let countryMargin = 0.15
+    static let tinyLandmass = 1.0
+    static let tinyWindow = CGSize(width: 4, height: 3)
     static let localSpanMeters = 20_000.0
 
     static let dotDiameter = 4.0
@@ -69,8 +71,8 @@ public struct MiniMapRenderer: Sendable {
         guard let country = atlas.country(containingLatitude: latitude, longitude: longitude) else {
             return worldImage(latitude: latitude, longitude: longitude, pointSize: pointSize, scale: scale)
         }
-        let box = country.boundingBox
-        let frame = box.insetBy(dx: -box.width * Self.countryMargin / 2, dy: -box.height * Self.countryMargin / 2)
+        guard let frame = countryFrame(latitude: latitude, longitude: longitude, aspect: pointSize.width / pointSize.height)
+        else { return nil }
         let projection = Projection(frame: frame, size: pointSize, fit: .contain)
         return render(pointSize: pointSize, scale: scale) { ctx in
             ctx.setFillColor(Self.neighbourColor)
@@ -81,6 +83,34 @@ public struct MiniMapRenderer: Sendable {
             for ring in country.polygons { fill(ring, projection, in: ctx) }
             drawDot(in: ctx, at: projection.point(latitude: latitude, longitude: longitude))
         }
+    }
+
+    /// Geographic frame (longitude/latitude) of the country view, or nil when the point is in no country.
+    ///
+    /// Frames the landmass containing the point plus the margin, so Azores, Madeira or French Guiana do not
+    /// stretch the view. A tiny landmass (under 1 degree in both directions) gets a fixed 4 x 3 degree
+    /// window around the point instead. The frame always has the aspect ratio of the image (`aspect` is
+    /// width / height); the shorter side is expanded.
+    func countryFrame(latitude: Double, longitude: Double, aspect: Double) -> CGRect? {
+        guard let country = atlas.country(containingLatitude: latitude, longitude: longitude),
+            let land = country.landmassBox(latitude: latitude, longitude: longitude)
+        else { return nil }
+        var frame: CGRect
+        if land.width < Self.tinyLandmass && land.height < Self.tinyLandmass {
+            frame = CGRect(
+                x: longitude - Self.tinyWindow.width / 2, y: latitude - Self.tinyWindow.height / 2,
+                width: Self.tinyWindow.width, height: Self.tinyWindow.height)
+        } else {
+            frame = land.insetBy(dx: -land.width * Self.countryMargin / 2, dy: -land.height * Self.countryMargin / 2)
+        }
+        if frame.width / frame.height < aspect {
+            let width = frame.height * aspect
+            frame = frame.insetBy(dx: -(width - frame.width) / 2, dy: 0)
+        } else {
+            let height = frame.width / aspect
+            frame = frame.insetBy(dx: 0, dy: -(height - frame.height) / 2)
+        }
+        return frame
     }
 
     private func localSnapshot(latitude: Double, longitude: Double, pointSize: CGSize) async -> CGImage? {

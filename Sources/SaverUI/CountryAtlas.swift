@@ -45,6 +45,25 @@ public final class CountryAtlas: Sendable {
             return false
         }
 
+        /// Bounding box of the landmass (polygon) containing the point; for a point just off the coast, of the
+        /// nearest one.
+        func landmassBox(latitude: Double, longitude: Double) -> CGRect? {
+            let point = CGPoint(x: longitude, y: latitude)
+            for (ring, box) in zip(polygons, polygonBoxes) where box.contains(point) {
+                if CountryAtlas.ringContains(ring, point) { return box }
+            }
+            var best: (box: CGRect, distance: Double)?
+            for (ring, box) in zip(polygons, polygonBoxes) where ring.count > 1 {
+                var previous = ring[ring.count - 1]
+                for current in ring {
+                    let d = CountryAtlas.distance(from: point, toSegment: previous, current)
+                    if d < (best?.distance ?? .infinity) { best = (box, d) }
+                    previous = current
+                }
+            }
+            return best?.box
+        }
+
         /// Distance in degrees to the nearest polygon edge, or nil when the point is far from the country.
         func distance(latitude: Double, longitude: Double, within limit: Double) -> Double? {
             let point = CGPoint(x: longitude, y: latitude)
