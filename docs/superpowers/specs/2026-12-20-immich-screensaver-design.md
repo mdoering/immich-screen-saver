@@ -1,7 +1,7 @@
 # Immich Screen Saver — Design
 
 Date: 2026-12-20
-Status: draft, awaiting approval (builder check done)
+Status: approved 2026-12-20
 
 ## Intent
 
