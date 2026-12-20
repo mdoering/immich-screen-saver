@@ -437,6 +437,57 @@ final class SaverEngineTests {
         await engine.waitUntilStopped()
     }
 
+    /// Stores a photo in the main cache for the engine's source, as an earlier session would have.
+    private func seedMainCache(_ id: String) async throws {
+        let settings = SaverSettings(serverURL: server.baseURL, secondsPerPhoto: 5)
+        let cache = ImageCache(directory: cacheDirectory.appending(path: "main"), limitBytes: 10_000_000)
+        let metadata = PhotoMetadata(
+            id: id, sourceKey: settings.sourceKey, takenLocal: nil, city: nil, state: nil, country: nil,
+            latitude: nil, longitude: nil, pixelWidth: 16, pixelHeight: 12, faces: [])
+        _ = try await cache.store(encodedImage(width: 16, height: 12, type: .jpeg), metadata: metadata, fileExtension: "jpg")
+        try await cache.persist()
+    }
+
+    /// A primary address that accepts the connection and never answers must not keep the screen black for the
+    /// probe timeouts: a cached photo shows within about two seconds.
+    @Test func hangingServerShowsACachedPhotoQuickly() async throws {
+        server.hang("/api/server/version")
+        try await seedMainCache("cached")
+        let engine = makeEngine()
+        let controller = makeController()
+        let started = ContinuousClock.now
+        engine.attach(screen: ScreenID(raw: 1), controller: controller, isPreview: false)
+
+        #expect(await eventually(timeout: .seconds(2)) { controller.lastShownID == "cached" })
+        #expect(ContinuousClock.now - started < .seconds(2))
+
+        let detached = ContinuousClock.now
+        engine.detach(screen: ScreenID(raw: 1))
+        await engine.waitUntilStopped()
+        #expect(ContinuousClock.now - detached < .seconds(1), "a hanging probe does not hold up the teardown")
+    }
+
+    /// The cached first photo only bridges the wait: once the server answers, photos come from it.
+    @Test func slowServerTakesOverAfterTheCachedFirstPhoto() async throws {
+        serveLibrary()
+        server.respond(
+            "/api/server/version", body: Fixture.data("v4", "server-version"), delay: .milliseconds(2500))
+        try await seedMainCache("cached")
+        let engine = makeEngine()
+        engine.photoIntervalOverride = 0.5
+        let controller = makeController()
+        let commits = Commits()
+        controller.didCommit = { commits.ids.append($0.metadata.id) }
+        engine.attach(screen: ScreenID(raw: 1), controller: controller, isPreview: false)
+
+        #expect(await eventually(timeout: .seconds(2)) { commits.ids.first == "cached" })
+        #expect(await eventually(timeout: .seconds(4)) { commits.ids.contains { fixtureImageIDs.contains($0) } })
+        #expect(await eventually { engine.state == .running })
+
+        engine.detach(screen: ScreenID(raw: 1))
+        await engine.waitUntilStopped()
+    }
+
     @Test func captivePortalCountsAsOfflineAndThePhotoCachePlays() async throws {
         // A captive portal answers every request with an HTML page.
         server.respond("/api/server/version", body: Data("<html>Sign in</html>".utf8))

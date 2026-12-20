@@ -15,8 +15,8 @@ public struct ScreenID: Hashable, Sendable {
 /// It never repeats a photo until the history resets, and never puts one photo on two screens at once
 /// unless the pool is smaller than the number of screens. When nothing free is left, a screen shows its
 /// own photo again (with a new Ken Burns path) rather than another screen's. While the source is
-/// unreachable it plays photos from the cache at once; a single background task retries the source at
-/// most once per `retryInterval`.
+/// unreachable it plays photos from the cache at once; a single background task retries the source, at once
+/// after the source is lost and then at most once per `retryInterval`.
 ///
 /// Each screen holds up to two kinds of photo: the one on screen and the ones reserved for it as upcoming
 /// (`reserveNextPhoto`, so the next photo can load while the current one shows). Neither kind goes to another
@@ -352,9 +352,17 @@ public actor PhotoQueue {
         }
     }
 
+    /// Goes offline. The first retry starts at once (the client tries the fallback address too), later ones
+    /// at most once per `retryInterval`.
     private func noteSourceFailure() {
+        let wasOnline = !isOffline
         isOffline = true
-        lastSourceFailure = clock.now
+        if wasOnline {
+            lastSourceFailure = nil
+            startRetryIfDue()
+        } else {
+            lastSourceFailure = clock.now
+        }
     }
 
     private func knownPoolSize() async -> Int? {

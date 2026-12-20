@@ -20,8 +20,12 @@ public struct RecordedRequest: Sendable {
 /// Unstubbed requests get a 404.
 public final class StubServer: Sendable {
     enum Reply: Sendable {
-        case response(status: Int, body: Data)
+        case response(status: Int, body: Data, delay: Duration)
         case failure(URLError.Code)
+        /// Never answers, like a server that accepts the connection and then hangs.
+        case hang
+        /// Answers with a redirect to `location`.
+        case redirect(status: Int, location: URL)
     }
 
     public let host: String
@@ -37,8 +41,8 @@ public final class StubServer: Sendable {
 
     public var requests: [RecordedRequest] { log.withLock { $0 } }
 
-    public func respond(_ key: String, status: Int = 200, body: Data = Data()) {
-        replies.withLock { $0[key] = .response(status: status, body: body) }
+    public func respond(_ key: String, status: Int = 200, body: Data = Data(), delay: Duration = .zero) {
+        replies.withLock { $0[key] = .response(status: status, body: body, delay: delay) }
     }
 
     public func respond(_ key: String, status: Int = 200, json: String) {
@@ -52,6 +56,16 @@ public final class StubServer: Sendable {
     /// Fails the request at transport level, like a refused connection.
     public func fail(_ key: String, code: URLError.Code) {
         replies.withLock { $0[key] = .failure(code) }
+    }
+
+    /// Never answers the request.
+    public func hang(_ key: String) {
+        replies.withLock { $0[key] = .hang }
+    }
+
+    /// Answers with a redirect (302 by default) to `location`.
+    public func redirect(_ key: String, to location: URL, status: Int = 302) {
+        replies.withLock { $0[key] = .redirect(status: status, location: location) }
     }
 
     /// Serves the standard fixture set for an Immich version (`v3` or `v4`).
@@ -75,12 +89,12 @@ public final class StubServer: Sendable {
         }
         return replies.withLock { replies in
             if let query, let exact = replies["\(path)?\(query)"] { return exact }
-            return replies[path] ?? .response(status: 404, body: Data(#"{"message":"Not Found"}"#.utf8))
+            return replies[path] ?? .response(status: 404, body: Data(#"{"message":"Not Found"}"#.utf8), delay: .zero)
         }
     }
 }
 
-public final class StubURLProtocol: URLProtocol {
+public final class StubURLProtocol: URLProtocol, @unchecked Sendable {
     private static let servers = Mutex<[String: StubServer]>([:])
 
     static func register(_ server: StubServer) {
@@ -89,6 +103,9 @@ public final class StubURLProtocol: URLProtocol {
 
     public override class func canInit(with request: URLRequest) -> Bool { true }
     public override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    /// Set by `stopLoading`, so a delayed answer is not delivered after the request was cancelled.
+    private let stopped = Mutex(false)
 
     public override func startLoading() {
         guard let url = request.url, let host = url.host,
@@ -100,17 +117,39 @@ public final class StubURLProtocol: URLProtocol {
         switch server.handle(request) {
         case .failure(let code):
             client?.urlProtocol(self, didFailWithError: URLError(code))
-        case .response(let status, let body):
+        case .hang:
+            break
+        case .redirect(let status, let location):
+            let response = HTTPURLResponse(
+                url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Location": location.absoluteString])!
+            var next = request
+            next.url = location
+            client?.urlProtocol(self, wasRedirectedTo: next, redirectResponse: response)
+            // Reached when the redirect is refused: the redirect response is the answer.
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocolDidFinishLoading(self)
+        case .response(let status, let body, let delay):
             let response = HTTPURLResponse(
                 url: url, statusCode: status, httpVersion: "HTTP/1.1",
                 headerFields: ["Content-Type": "application/json"])!
-            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-            client?.urlProtocol(self, didLoad: body)
-            client?.urlProtocolDidFinishLoading(self)
+            let deliver: @Sendable () -> Void = { [self] in
+                guard !stopped.withLock({ $0 }) else { return }
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: body)
+                client?.urlProtocolDidFinishLoading(self)
+            }
+            if delay == .zero {
+                deliver()
+            } else {
+                let seconds = Double(delay.components.seconds) + Double(delay.components.attoseconds) / 1e18
+                DispatchQueue.global().asyncAfter(deadline: .now() + seconds) { deliver() }
+            }
         }
     }
 
-    public override func stopLoading() {}
+    public override func stopLoading() {
+        stopped.withLock { $0 = true }
+    }
 }
 
 extension URLRequest {

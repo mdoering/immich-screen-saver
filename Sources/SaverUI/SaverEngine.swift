@@ -98,6 +98,8 @@ public final class SaverEngine {
     var photoIntervalOverride: Double?
     /// Wait before trying another photo after one failed to decode.
     var decodeRetryDelay: Duration = .milliseconds(500)
+    /// How long a screen's first photo waits for the server before a cached photo bridges the wait.
+    var startupCacheGrace: Duration = .milliseconds(1500)
 
     /// Keyed by `isPreview`.
     private var pipelines: [Bool: Pipeline] = [:]
@@ -391,7 +393,23 @@ public final class SaverEngine {
     /// Look-ahead: right after a photo goes on screen the loop asks the queue for the next one (reserved for
     /// this screen, recorded as shown only once it is on screen) and decodes it, then waits for its slot. So the
     /// change happens on time, at the scheduled moment or as soon as a late photo is ready.
+    ///
+    /// Startup: when the server has not produced the first photo within `startupCacheGrace` (a primary address
+    /// that hangs, say), a cached photo goes up first and the request still in flight becomes the next photo.
     private func run(screen: ScreenID, controller: SlideshowController, pipeline: Pipeline) async {
+        var pending: Task<PhotoQueue.Outcome, Never>?
+        await loop(screen: screen, controller: controller, pipeline: pipeline, pending: &pending)
+        // A request still in flight is cancelled and awaited, so nothing is handed out after the loop ends.
+        if let pending {
+            pending.cancel()
+            _ = await pending.value
+        }
+    }
+
+    private func loop(
+        screen: ScreenID, controller: SlideshowController, pipeline: Pipeline,
+        pending: inout Task<PhotoQueue.Outcome, Never>?
+    ) async {
         guard let partsTask = pipeline.parts else {
             controller.showMessage(Self.notConfiguredMessage)
             return
@@ -411,7 +429,22 @@ public final class SaverEngine {
                 controller.showMessage(Self.message(for: failure))
                 return
             }
-            let outcome = await queue.reserveNextPhoto(for: screen, maxPixelSize: maxPixelSize, wantFaces: true)
+            let request =
+                pending ?? Task { await queue.reserveNextPhoto(for: screen, maxPixelSize: maxPixelSize, wantFaces: true) }
+            pending = request
+            var bridging: PhotoQueue.Outcome?
+            if due == nil, await Self.outcome(of: request, within: startupCacheGrace) == nil {
+                // The server is slow to answer: bridge with a cached photo; the request becomes the next photo.
+                let cached = await queue.reserveCachedPhoto(for: screen)
+                if case .photo = cached { bridging = cached }
+            }
+            let outcome: PhotoQueue.Outcome
+            if let bridging {
+                outcome = bridging
+            } else {
+                outcome = await Self.outcome(of: request)
+                pending = nil
+            }
             guard !Task.isCancelled, pipeline.connectFailure == nil else { continue }
 
             let item: PhotoItem
@@ -466,6 +499,27 @@ public final class SaverEngine {
     private static func sleep(for duration: Duration) async -> Bool {
         try? await Task.sleep(for: duration)
         return !Task.isCancelled
+    }
+
+    /// The queue request's outcome; cancelling the caller cancels the request.
+    private static func outcome(of request: Task<PhotoQueue.Outcome, Never>) async -> PhotoQueue.Outcome {
+        await withTaskCancellationHandler {
+            await request.value
+        } onCancel: {
+            request.cancel()
+        }
+    }
+
+    /// The queue request's outcome if it comes within `timeout`, otherwise nil while the request keeps running.
+    /// Cancelling the caller cancels the request.
+    private static func outcome(of request: Task<PhotoQueue.Outcome, Never>, within timeout: Duration) async
+        -> PhotoQueue.Outcome?
+    {
+        await withTaskCancellationHandler {
+            await SlideshowController.value(of: request, within: timeout)
+        } onCancel: {
+            request.cancel()
+        }
     }
 
     /// False when cancelled.

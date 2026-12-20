@@ -238,19 +238,47 @@ private func ids(_ prefix: String, _ count: Int) -> [String] { (0..<count).map {
         let slowSource = FakeSource(ids: ids("p", 5), failing: true)
         let slow = env.queue(slowSource, retryInterval: .seconds(60))
         for _ in 0..<3 { _ = await slow.next(for: screenA, maxPixelSize: 64, wantFaces: false) }
+        // One retry at once after the failure, then none within the interval.
+        #expect(await eventually { slowSource.reconnectCalls == 1 })
+        try await Task.sleep(for: .milliseconds(50))
+        for _ in 0..<3 { _ = await slow.next(for: screenA, maxPixelSize: 64, wantFaces: false) }
         #expect(slowSource.batchCalls == 1)
-        #expect(slowSource.reconnectCalls == 0)
+        #expect(slowSource.reconnectCalls == 1)
 
         let source = FakeSource(ids: ["p0"], failing: true)
-        let queue = env.queue(source, retryInterval: .zero)
+        source.setHoldReconnect(true)
+        let queue = env.queue(source, retryInterval: .seconds(60))
         #expect(await queue.next(for: screenB, maxPixelSize: 64, wantFaces: false)?.metadata.id == "c1")
         #expect(await queue.isOffline)
+        #expect(await eventually { source.isReconnectWaiting }, "the first retry starts at once")
         source.setFailing(false)
         // Still offline: served from the cache while the retry runs in the background.
         #expect(await queue.next(for: screenB, maxPixelSize: 64, wantFaces: false)?.metadata.id == "c1")
+        source.releaseReconnect()
         #expect(await eventually { await queue.isOffline == false })
         #expect(source.reconnectCalls == 1, "re-probes the server before asking for photos again")
         #expect(await queue.next(for: screenB, maxPixelSize: 64, wantFaces: false)?.metadata.id == "p0")
+    }
+
+    /// Losing the network mid-session retries at once (the client then tries the fallback address), not only
+    /// after a whole retry interval.
+    @Test func firstRetryAfterLosingTheSourceRunsAtOnce() async throws {
+        let env = Env()
+        defer { env.cleanUp() }
+        try await env.seedCache("c1", sourceKey: "K")
+        let source = FakeSource(ids: ids("p", 5), script: [["p0", "p1"]])
+        let queue = env.queue(
+            source, failingIDs: ["p1"], failure: .unreachable(underlying: "x"), retryInterval: .seconds(60))
+        #expect(await queue.next(for: screenA, maxPixelSize: 64, wantFaces: false)?.metadata.id == "p0")
+
+        // The buffered photo fails to download for want of a network: the queue goes offline.
+        source.setHoldReconnect(true)
+        _ = await queue.next(for: screenA, maxPixelSize: 64, wantFaces: false)
+        #expect(await queue.isOffline)
+        #expect(await eventually { source.isReconnectWaiting }, "the retry starts at once")
+        source.releaseReconnect()
+        #expect(await eventually { await queue.isOffline == false }, "back online without waiting 60 s")
+        #expect(source.reconnectCalls == 1)
     }
 
     @Test func sourceChangeResetsHistory() async throws {

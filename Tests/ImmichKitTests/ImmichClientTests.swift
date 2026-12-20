@@ -1,13 +1,23 @@
 import Foundation
+import Synchronization
 import Testing
 import TestSupport
 
 import ImmichKit
 
-private func makeClient(_ server: StubServer, fallback: StubServer? = nil, key: String = "k") -> ImmichClient {
+private func makeClient(
+    _ server: StubServer, fallback: StubServer? = nil, key: String = "k", probeTimeout: Duration = .seconds(3)
+) -> ImmichClient {
     ImmichClient(
         endpoint: ServerEndpoint(primary: server.baseURL, fallback: fallback?.baseURL),
-        apiKey: key, session: stubbedSession())
+        apiKey: key, session: stubbedSession(), probeTimeout: probeTimeout)
+}
+
+/// Set once by a background call when it returns.
+private final class Flag: Sendable {
+    private let value = Mutex(false)
+    var isSet: Bool { value.withLock { $0 } }
+    func set() { value.withLock { $0 = true } }
 }
 
 private func jsonBody(_ request: RecordedRequest) throws -> [String: Any] {
@@ -59,7 +69,7 @@ struct ImmichClientTests {
         #expect(request.query == "id=asset-1")
     }
 
-    @Test func sendsApiKeyHeaderOnEveryRequest() async throws {
+    @Test func sendsApiKeyHeaderOnEveryAuthenticatedRequestButNotTheProbe() async throws {
         let server = StubServer()
         server.serve(version: "v4")
         server.respond("/api/assets/x/thumbnail", body: Data([0xFF]))
@@ -70,7 +80,121 @@ struct ImmichClientTests {
         _ = try await client.faces(assetID: "x")
         _ = try await client.imageData(assetID: "x", variant: .preview)
         #expect(server.requests.count >= 6)
-        #expect(server.requests.allSatisfy { $0.header("x-api-key") == "k" })
+        let probes = server.requests.filter { $0.path == "/api/server/version" }
+        #expect(probes.count == 1)
+        #expect(probes.allSatisfy { $0.header("x-api-key") == nil }, "the version endpoint needs no key")
+        #expect(server.requests.filter { $0.path != "/api/server/version" }.allSatisfy { $0.header("x-api-key") == "k" })
+    }
+
+    @Test func concurrentConnectsShareOneProbe() async throws {
+        let server = StubServer()
+        server.serve(version: "v4")
+        server.respond("/api/server/version", body: Fixture.data("v4", "server-version"), delay: .milliseconds(200))
+        let client = makeClient(server)
+
+        async let first = client.connect()
+        async let second = client.connect()
+        async let albums = client.albums()
+        let versions = try await [first, second]
+        #expect(versions.allSatisfy { $0.major == 4 })
+        #expect(try await albums.count == 2)
+        #expect(server.requests.filter { $0.path == "/api/server/version" }.count == 1)
+    }
+
+    @Test func aCancelledConnectReturnsAtOnceWhileOthersKeepWaiting() async throws {
+        let server = StubServer()
+        server.serve(version: "v4")
+        server.respond("/api/server/version", body: Fixture.data("v4", "server-version"), delay: .milliseconds(500))
+        let client = makeClient(server)
+
+        let cancelled = Task { try await client.connect() }
+        let waiting = Task { try await client.connect() }
+        try await Task.sleep(for: .milliseconds(50))
+        let started = ContinuousClock.now
+        cancelled.cancel()
+        await #expect(throws: CancellationError.self) { try await cancelled.value }
+        #expect(ContinuousClock.now - started < .milliseconds(300))
+        #expect(try await waiting.value.major == 4)
+        #expect(server.requests.filter { $0.path == "/api/server/version" }.count == 1)
+    }
+
+    @Test func probeAbandonedByEveryCallerIsCancelled() async throws {
+        let server = StubServer()
+        server.hang("/api/server/version")
+        let client = makeClient(server, probeTimeout: .seconds(30))
+
+        let call = Task { try await client.connect() }
+        try await Task.sleep(for: .milliseconds(50))
+        call.cancel()
+        await #expect(throws: CancellationError.self) { try await call.value }
+
+        // A new call starts a new probe rather than joining the abandoned one.
+        server.serve(version: "v4")
+        #expect(try await client.connect().major == 4)
+        #expect(server.requests.filter { $0.path == "/api/server/version" }.count == 2)
+    }
+
+    @Test func hangingPrimaryFallsBackAfterTheProbeTimeout() async throws {
+        let primary = StubServer()
+        primary.hang("/api/server/version")
+        let fallback = StubServer()
+        fallback.serve(version: "v4")
+        let client = makeClient(primary, fallback: fallback, probeTimeout: .milliseconds(300))
+
+        let started = ContinuousClock.now
+        #expect(try await client.connect().major == 4)
+        #expect(ContinuousClock.now - started < .seconds(2))
+        _ = try await client.albums()
+        #expect(fallback.requests.contains { $0.path == "/api/albums" })
+    }
+
+    @Test func defaultProbeTimeoutIsShort() {
+        #expect(ImmichClient.defaultProbeTimeout == .seconds(3))
+    }
+
+    @Test func crossHostRedirectIsRefusedAndTheKeyNotSent() async throws {
+        let server = StubServer()
+        server.serve(version: "v4")
+        let elsewhere = StubServer()
+        elsewhere.respond("/stolen", body: Data([0xFF]))
+        server.redirect("/api/assets/x/thumbnail", to: elsewhere.baseURL.appending(path: "stolen"))
+        let client = makeClient(server)
+
+        await #expect(throws: ImmichError.http(status: 302)) {
+            try await client.imageData(assetID: "x", variant: .fullsize)
+        }
+        #expect(elsewhere.requests.isEmpty, "the key must not travel to another host")
+    }
+
+    @Test func sameHostRedirectIsFollowedWithTheKey() async throws {
+        let server = StubServer()
+        server.serve(version: "v4")
+        // A default Immich server answers fullsize with a redirect to the original.
+        server.redirect("/api/assets/x/thumbnail", to: server.baseURL.appending(path: "api/assets/x/original"))
+        server.respond("/api/assets/x/original", body: Data([0xAB]))
+        let client = makeClient(server)
+
+        #expect(try await client.imageData(assetID: "x", variant: .fullsize) == Data([0xAB]))
+        let original = try #require(server.requests.first { $0.path == "/api/assets/x/original" })
+        #expect(original.header("x-api-key") == "k")
+    }
+
+    @Test(arguments: [
+        ("https://immich.example.test/a", "https://immich.example.test/b", true),
+        ("https://immich.example.test/a", "https://IMMICH.example.test:443/b", true),
+        ("https://immich.example.test:8443/a", "https://immich.example.test:8443/b", true),
+        ("http://immich.example.test/a", "https://immich.example.test/b", true),
+        ("http://immich.example.test:2283/a", "https://immich.example.test/b", true),
+        ("https://immich.example.test/a", "https://other.example.test/b", false),
+        ("https://immich.example.test/a", "https://immich.example.test:8443/b", false),
+        ("https://immich.example.test/a", "http://immich.example.test/b", false),
+        ("http://immich.example.test:2283/a", "http://immich.example.test:80/b", false),
+        ("https://immich.example.test/a", "ftp://immich.example.test/b", false),
+    ])
+    func redirectPolicy(from: String, to: String, allowed: Bool) throws {
+        let source = try #require(URL(string: from))
+        let target = try #require(URL(string: to))
+        #expect(RedirectPolicy.allows(from: source, to: target) == allowed)
     }
 
     @Test func randomSearchBodyExcludesHiddenAndVideos() async throws {
