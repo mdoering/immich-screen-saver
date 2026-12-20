@@ -24,12 +24,22 @@ final class ImmichScreenSaverView: ScreenSaverView {
         wantsLayer = true
         // Animation is layer-driven; animateOneFrame does nothing.
         animationTimeInterval = 1.0 / 2
-        guard let layer else { return nil }
-        layer.backgroundColor = NSColor.black.cgColor
+        layer?.backgroundColor = NSColor.black.cgColor
+
+        // Photos go into a layer-hosting subview whose layer tree AppKit leaves alone. Sublayers added straight
+        // to this view's own AppKit-managed layer end up hidden behind its drawn black background on macOS 26,
+        // while the overlay (a later subview) stays visible above.
+        let photoView = NSView(frame: NSRect(origin: .zero, size: frame.size))
+        let photoLayer = CALayer()
+        photoLayer.backgroundColor = NSColor.black.cgColor
+        photoView.layer = photoLayer
+        photoView.wantsLayer = true
+        photoView.autoresizingMask = [.width, .height]
+        addSubview(photoView)
 
         let scale = NSScreen.main?.backingScaleFactor ?? 2
         let controller = SlideshowController(
-            hostLayer: layer,
+            hostLayer: photoLayer,
             screenPixelSize: CGSize(width: frame.width * scale, height: frame.height * scale),
             showsOverlay: !isPreview,
             mapProvider: SaverEngine.shared.mapProvider { [weak self] in
@@ -49,6 +59,9 @@ final class ImmichScreenSaverView: ScreenSaverView {
     override var configureSheet: NSWindow? { OptionsWindowController.makeSheetWindow(for: .shared) }
 
     override func animateOneFrame() {}
+
+    /// Nothing to draw: the layers show the photos, and ScreenSaverView's own black fill is not needed.
+    override func draw(_ rect: NSRect) {}
 
     override func startAnimation() {
         super.startAnimation()
