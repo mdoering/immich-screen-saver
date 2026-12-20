@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import ImmichKit
 import SaverCore
@@ -38,10 +39,12 @@ private final class MemorySecretStore: SecretStore {
 private final class FakeCache: CacheControlling {
     var bytes: Int64 = 1_500_000_000
     var clearCount = 0
+    var clearFails = false
 
     func usageBytes() async -> Int64 { bytes }
     func clear() async throws {
         clearCount += 1
+        if clearFails { throw CocoaError(.fileWriteNoPermission) }
         bytes = 0
     }
 }
@@ -286,5 +289,128 @@ private struct Rig {
         let found = await model.searchHome("  Berlin ")
         #expect(found == [HomeLocation(latitude: 1, longitude: 2, label: "Berlin")])
         #expect(await model.searchHome("   ").isEmpty)
+    }
+
+    // MARK: Stale albums
+
+    private func configured(albumIDs: [String], server: StubServer) -> Rig {
+        let settings = SaverSettings(serverURL: server.baseURL, albumIDs: albumIDs)
+        return Rig(settings: settings, key: "key")
+    }
+
+    @Test func successfulTestPrunesAlbumsTheServerDoesNotHave() async {
+        let server = StubServer()
+        server.serve(version: "v4")
+        let rig = configured(albumIDs: ["a1", "deleted"], server: server)
+        #expect(rig.model.selectedAlbumCount == 2, "unchanged until the albums are known")
+
+        await rig.model.testConnection()
+
+        #expect(rig.model.settings.albumIDs == ["a1"])
+        #expect(rig.model.selectedAlbumCount == 1)
+        #expect(rig.model.save())
+        #expect(rig.store.load().albumIDs == ["a1"])
+    }
+
+    @Test func onlyStaleAlbumsCannotBeSaved() async {
+        let server = StubServer()
+        server.serve(version: "v4")
+        let rig = configured(albumIDs: ["deleted"], server: server)
+
+        await rig.model.testConnection()
+
+        #expect(rig.model.selectedAlbumCount == 0)
+        #expect(!rig.model.save())
+        #expect(rig.model.validationError == "Choose at least one album, or show the whole library.")
+        #expect(rig.store.saveCount == 0)
+    }
+
+    @Test func albumsStayUnchangedWithoutASuccessfulTest() async {
+        let server = StubServer()
+        server.serve(version: "v4")
+        server.respond("/api/albums", status: 401, json: "{}")
+        server.respond("/api/albums?shared=true", status: 401, json: "{}")
+        let rig = configured(albumIDs: ["x"], server: server)
+
+        await rig.model.testConnection()  // fails: the key is rejected
+
+        #expect(rig.model.settings.albumIDs == ["x"])
+        #expect(rig.model.selectedAlbumCount == 1)
+        #expect(rig.model.save())
+        #expect(rig.store.load().albumIDs == ["x"])
+    }
+
+    // MARK: Test results
+
+    @Test func editingTheAddressOrKeyClearsTheResultAndTheLoadedAlbums() async {
+        let server = StubServer()
+        server.serve(version: "v4")
+        let rig = configured(albumIDs: [], server: server)
+        await rig.model.testConnection()
+        #expect(rig.model.connectionResult != nil)
+        #expect(!rig.model.albums.isEmpty)
+
+        rig.model.apiKey = "other"
+
+        #expect(rig.model.connectionResult == nil)
+        #expect(rig.model.albums.isEmpty)
+    }
+
+    @Test func aTestOvertakenByAnEditIsDiscarded() async {
+        let server = StubServer()
+        server.serve(version: "v4")
+        let rig = configured(albumIDs: [], server: server)
+
+        let running = Task { await rig.model.testConnection() }
+        await Task.yield()  // the test is under way
+        rig.model.serverURLText = server.baseURL.absoluteString + "/"
+        _ = await running.value
+
+        #expect(rig.model.connectionResult == nil)
+        #expect(rig.model.albums.isEmpty)
+        #expect(!rig.model.isTesting)
+    }
+
+    @Test func testReportsAnInvalidFallbackAddress() async {
+        let server = StubServer()
+        server.serve(version: "v4")
+        let rig = configured(albumIDs: [], server: server)
+        rig.model.fallbackURLText = "ftp://nas"
+
+        let result = await rig.model.testConnection()
+
+        #expect(result == .failed(message: "The fallback address must start with http:// or https://."))
+        #expect(rig.model.validationError == "The fallback address must start with http:// or https://.")
+        #expect(server.requests.isEmpty)
+    }
+
+    // MARK: Cache errors
+
+    @Test func clearCacheFailureShowsBesideTheCacheControls() async {
+        let rig = Rig()
+        rig.cache.clearFails = true
+
+        await rig.model.clearCache()
+
+        #expect(rig.model.cacheError?.hasPrefix("The cache could not be cleared") == true)
+        #expect(rig.model.validationError == nil)
+        #expect(!rig.model.isClearingCache)
+
+        rig.cache.clearFails = false
+        await rig.model.clearCache()
+        #expect(rig.model.cacheError == nil)
+    }
+
+    // MARK: Window
+
+    @Test func windowIsReleasedWhenItCloses() {
+        let before = OptionsWindowController.shownCount
+        let rig = Rig()
+        let window = OptionsWindowController.makeSheetWindow(model: rig.model)
+        #expect(OptionsWindowController.shownCount == before + 1)
+
+        NotificationCenter.default.post(name: NSWindow.willCloseNotification, object: window)
+
+        #expect(OptionsWindowController.shownCount == before)
     }
 }

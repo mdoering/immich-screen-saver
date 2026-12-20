@@ -106,6 +106,9 @@ public final class SaverEngine {
     private var liveLoops: Set<Int> = []
     private var nextLoopID = 0
     private var nextPipelineID = 0
+    /// Screens `clear()` detached and will re-attach, with the controller to put back. A detach or attach of
+    /// the same screen while the clear is suspended removes it, so a view that stopped is not revived.
+    private var suspended: [ScreenID: SlideshowController] = [:]
     private static var atlasWarmed = false
 
     public var state: EngineState {
@@ -139,6 +142,7 @@ public final class SaverEngine {
 
     /// Starts a slideshow on `controller`. A screen that is already attached is detached first.
     public func attach(screen: ScreenID, controller: SlideshowController, isPreview: Bool) {
+        suspended[screen] = nil
         if attachments[screen] != nil { detach(screen: screen) }
         let pipeline = pipelines[isPreview] ?? startPipeline(isPreview: isPreview, controller: controller)
         pipeline.screens.insert(screen)
@@ -158,7 +162,10 @@ public final class SaverEngine {
     /// With `controller`, only that controller's attachment is detached: a stale view whose screen was taken
     /// over by a newer one cannot stop the newer slideshow.
     public func detach(screen: ScreenID, controller: SlideshowController? = nil) {
-        guard let attachment = attachments[screen] else { return }
+        guard let attachment = attachments[screen] else {
+            if let held = suspended[screen], controller == nil || controller === held { suspended[screen] = nil }
+            return
+        }
         if let controller, attachment.controller !== controller { return }
         attachments[screen] = nil
         attachment.loop.cancel()
@@ -218,10 +225,14 @@ public final class SaverEngine {
     /// to the cache meanwhile, and re-attached afterwards: they rebuild their pipeline and refill the cache.
     public func clear() async throws {
         let running = attachments.filter { !$0.value.isPreview }
+        for (screen, attachment) in running { suspended[screen] = attachment.controller }
         for screen in running.keys { detach(screen: screen) }
         await waitUntilStopped()
         defer {
-            for (screen, attachment) in running where attachments[screen] == nil {
+            for (screen, attachment) in running {
+                // Only a screen nobody detached or re-attached meanwhile, and whose view is still the one.
+                guard suspended[screen] === attachment.controller, attachments[screen] == nil else { continue }
+                suspended[screen] = nil
                 attach(screen: screen, controller: attachment.controller, isPreview: false)
             }
         }

@@ -7,8 +7,13 @@ import SwiftUI
 /// DevHost.
 @MainActor
 public enum OptionsWindowController {
+    private struct Shown {
+        let window: NSWindow
+        let closeObserver: any NSObjectProtocol
+    }
+
     /// Windows on screen. Nothing else owns them while a sheet is open, so they are kept here until closed.
-    private static var shown: [ObjectIdentifier: NSWindow] = [:]
+    private static var shown: [ObjectIdentifier: Shown] = [:]
 
     /// A new window on every call (the saver's Options button is unreliable when a window is reused), sized
     /// about 520×640, showing the form for `model`. Cancel and Save end the sheet, or hide the window when it
@@ -22,13 +27,27 @@ public enum OptionsWindowController {
         let id = ObjectIdentifier(window)
         window.contentView = NSHostingView(
             rootView: OptionsView(model: model) { [weak window] in
-                shown[id] = nil
+                release(id)
                 guard let window else { return }
                 end(window)
             })
-        shown[id] = window
+        // Any other way the window goes away (the close button, a torn down sheet) releases it as well.
+        let observer = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification, object: window, queue: .main
+        ) { _ in
+            MainActor.assumeIsolated { release(id) }
+        }
+        shown[id] = Shown(window: window, closeObserver: observer)
         return window
     }
+
+    private static func release(_ id: ObjectIdentifier) {
+        guard let entry = shown.removeValue(forKey: id) else { return }
+        NotificationCenter.default.removeObserver(entry.closeObserver)
+    }
+
+    /// Windows still held. For tests.
+    static var shownCount: Int { shown.count }
 
     /// A sheet window for `engine`'s stores and the production client.
     public static func makeSheetWindow(for engine: SaverEngine) -> NSWindow {

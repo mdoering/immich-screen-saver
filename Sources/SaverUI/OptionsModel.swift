@@ -32,17 +32,24 @@ public final class OptionsModel {
     public static let cacheLimitChoices: [Int64] = [500_000_000, 1_000_000_000, 2_000_000_000, 5_000_000_000, 10_000_000_000]
 
     public var settings: SaverSettings
-    public var apiKey: String
+    public var apiKey: String { didSet { if apiKey != oldValue { connectionInputsChanged() } } }
     /// The address fields are text so they can be edited freely; `save()` turns them into URLs.
-    public var serverURLText: String
-    public var fallbackURLText: String
+    public var serverURLText: String { didSet { if serverURLText != oldValue { connectionInputsChanged() } } }
+    public var fallbackURLText: String { didSet { if fallbackURLText != oldValue { connectionInputsChanged() } } }
     /// Show only the selected albums, rather than the whole library.
     public var useAlbums: Bool
     public private(set) var albums: [Album] = []
     public private(set) var connectionResult: ConnectionResult?
     public private(set) var isTesting = false
     public private(set) var cacheUsageText = "Calculating…"
+    public private(set) var isClearingCache = false
     public var validationError: String?
+    /// Why the cache could not be cleared; shown beside the cache controls.
+    public private(set) var cacheError: String?
+    /// True once `albums` came from a successful test of the current address and key.
+    @ObservationIgnored private var albumsLoaded = false
+    /// Counts started tests and edits, so an outdated test result is dropped.
+    @ObservationIgnored private var testGeneration = 0
 
     @ObservationIgnored private let store: any SettingsStore
     @ObservationIgnored private let secrets: any SecretStore
@@ -81,30 +88,55 @@ public final class OptionsModel {
     }
 
     /// Probes the server, then lists the albums, which needs the key: the version endpoint answers without one.
+    /// A result that an edit or a newer test has overtaken is returned but not recorded. After a success the
+    /// selection drops albums the server no longer has.
     @discardableResult
     public func testConnection() async -> ConnectionResult {
+        testGeneration += 1
+        let generation = testGeneration
         guard let primary = Self.parseURL(serverURLText), !trimmedKey.isEmpty else {
-            return finish(.failed(message: Self.message(for: .notConfigured)))
+            return finish(.failed(message: Self.message(for: .notConfigured)), generation: generation)
         }
-        let fallback = Self.parseURL(fallbackURLText)
+        let fallbackText = fallbackURLText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallback = Self.parseURL(fallbackText)
+        if !fallbackText.isEmpty, fallback == nil {
+            validationError = Self.invalidFallbackMessage
+            return finish(.failed(message: Self.invalidFallbackMessage), generation: generation)
+        }
         let client = clientFactory(ServerEndpoint(primary: primary, fallback: fallback), trimmedKey)
         isTesting = true
-        defer { isTesting = false }
         do {
             let version = try await client.connect()
             let found = try await client.albums()
+            guard generation == testGeneration else { return .ok(version, albumCount: found.count) }
             albums = found.sorted { $0.albumName.localizedStandardCompare($1.albumName) == .orderedAscending }
-            return finish(.ok(version, albumCount: found.count))
+            albumsLoaded = true
+            let known = Set(found.map(\.id))
+            settings.albumIDs.removeAll { !known.contains($0) }
+            return finish(.ok(version, albumCount: found.count), generation: generation)
         } catch let error as ImmichError {
-            return finish(.failed(message: Self.message(for: error)))
+            return finish(.failed(message: Self.message(for: error)), generation: generation)
         } catch {
-            return finish(.failed(message: Self.message(for: .unreachable(underlying: error.localizedDescription))))
+            return finish(
+                .failed(message: Self.message(for: .unreachable(underlying: error.localizedDescription))),
+                generation: generation)
         }
     }
 
-    private func finish(_ result: ConnectionResult) -> ConnectionResult {
+    private func finish(_ result: ConnectionResult, generation: Int) -> ConnectionResult {
+        guard generation == testGeneration else { return result }
         connectionResult = result
+        isTesting = false
         return result
+    }
+
+    /// An edit of the address or key makes the last result, and the albums it loaded, stale.
+    private func connectionInputsChanged() {
+        testGeneration += 1
+        isTesting = false
+        connectionResult = nil
+        albums = []
+        albumsLoaded = false
     }
 
     public static func message(for error: ImmichError) -> String {
@@ -129,6 +161,11 @@ public final class OptionsModel {
     }
 
     // MARK: Albums
+
+    /// Selected albums that exist: once the list is loaded, ids it does not contain do not count.
+    public var selectedAlbumCount: Int {
+        albumsLoaded ? Set(settings.albumIDs).intersection(albums.map(\.id)).count : settings.albumIDs.count
+    }
 
     public func isSelected(albumID: String) -> Bool {
         settings.albumIDs.contains(albumID)
@@ -187,12 +224,16 @@ public final class OptionsModel {
     }
 
     public func clearCache() async {
+        guard !isClearingCache else { return }
+        isClearingCache = true
+        cacheError = nil
         do {
             try await cache.clear()
         } catch {
-            validationError = "The cache could not be cleared: \(error.localizedDescription)"
+            cacheError = "The cache could not be cleared: \(error.localizedDescription)"
         }
         await refreshCacheUsage()
+        isClearingCache = false
     }
 
     // MARK: Save
@@ -208,16 +249,20 @@ public final class OptionsModel {
         var fallback: URL?
         if !fallbackText.isEmpty {
             guard let url = Self.parseURL(fallbackText) else {
-                return reject("The fallback address must start with http:// or https://.")
+                return reject(Self.invalidFallbackMessage)
             }
             fallback = url
         }
         guard !trimmedKey.isEmpty else { return reject("Enter the API key.") }
-        if useAlbums, settings.albumIDs.isEmpty {
+        var result = settings
+        if albumsLoaded {
+            let known = Set(albums.map(\.id))
+            result.albumIDs.removeAll { !known.contains($0) }
+        }
+        if useAlbums, result.albumIDs.isEmpty {
             return reject("Choose at least one album, or show the whole library.")
         }
 
-        var result = settings
         result.serverURL = primary
         result.fallbackURL = fallback
         if !useAlbums { result.albumIDs = [] }
@@ -231,6 +276,8 @@ public final class OptionsModel {
         onSave()
         return true
     }
+
+    private static let invalidFallbackMessage = "The fallback address must start with http:// or https://."
 
     private func reject(_ message: String) -> Bool {
         validationError = message

@@ -116,7 +116,7 @@ public struct OptionsView: View {
                 }
             }
             .frame(height: 150)
-            Text("\(model.settings.albumIDs.count) selected")
+            Text("\(model.selectedAlbumCount) selected")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -182,7 +182,16 @@ public struct OptionsView: View {
                 }
             }
             LabeledContent("Used", value: model.cacheUsageText)
-            Button("Clear Cache") { Task { await model.clearCache() } }
+            HStack {
+                Button("Clear Cache") { Task { await model.clearCache() } }
+                    .disabled(model.isClearingCache)
+                if model.isClearingCache { ProgressView().controlSize(.small) }
+            }
+            if let error = model.cacheError {
+                Label(error, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.red)
+                    .font(.callout)
+            }
         }
     }
 

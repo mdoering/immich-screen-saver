@@ -412,6 +412,24 @@ final class SaverEngineTests {
         #expect(await engine.usageBytes() == 0, "also clears on disk when nothing is running")
     }
 
+    @Test func viewStoppedDuringClearIsNotReattached() async throws {
+        serveLibrary()
+        let engine = makeEngine()
+        let controller = makeController()
+        engine.attach(screen: ScreenID(raw: 1), controller: controller, isPreview: false)
+        #expect(await eventually(timeout: .seconds(4)) { controller.lastShownID != nil })
+
+        let clearing = Task { try await engine.clear() }
+        // The clear runs up to its first suspension: the screen is detached, the teardown not finished.
+        await Task.yield()
+        engine.detach(screen: ScreenID(raw: 1), controller: controller)
+        try await clearing.value
+        await engine.waitUntilStopped()
+
+        #expect(engine.pipelineCount == 0, "the stopped view stays stopped")
+        #expect(engine.activeLoopCount == 0)
+    }
+
     @Test func localMapComesFromTheCacheWhenAttached() async throws {
         let cache = ImageCache(directory: directory.appending(path: "maps"), limitBytes: 10_000_000)
         let metadata = PhotoMetadata(
