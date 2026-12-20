@@ -388,6 +388,30 @@ final class SaverEngineTests {
         await engine.waitUntilStopped()
     }
 
+    @Test func clearCacheEmptiesTheMainCacheAndKeepsTheScreenRunning() async throws {
+        serveLibrary()
+        let engine = makeEngine()
+        let controller = makeController()
+        #expect(await engine.usageBytes() == 0)
+        engine.attach(screen: ScreenID(raw: 1), controller: controller, isPreview: false)
+        #expect(await eventually(timeout: .seconds(4)) { controller.lastShownID != nil })
+        #expect(await engine.usageBytes() > 0)
+        let before = try #require(await engine.parts(isPreview: false))
+
+        try await engine.clear()
+
+        // The screen was re-attached to a rebuilt pipeline, which starts from an empty cache and refills it.
+        #expect(engine.pipelineCount == 1)
+        let after = try #require(await engine.parts(isPreview: false))
+        #expect(after.cache !== before.cache)
+        #expect(await eventually(timeout: .seconds(4)) { await engine.usageBytes() > 0 })
+
+        engine.detach(screen: ScreenID(raw: 1))
+        await engine.waitUntilStopped()
+        try await engine.clear()
+        #expect(await engine.usageBytes() == 0, "also clears on disk when nothing is running")
+    }
+
     @Test func localMapComesFromTheCacheWhenAttached() async throws {
         let cache = ImageCache(directory: directory.appending(path: "maps"), limitBytes: 10_000_000)
         let metadata = PhotoMetadata(

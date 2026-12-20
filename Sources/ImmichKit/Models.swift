@@ -2,7 +2,7 @@ import CoreGraphics
 import Foundation
 
 /// A semantic server version as reported by `GET /api/server/version`.
-public struct ServerVersion: Codable, Comparable, Sendable {
+public struct ServerVersion: Codable, Comparable, Sendable, CustomStringConvertible {
     public let major: Int
     public let minor: Int
     public let patch: Int
@@ -15,6 +15,9 @@ public struct ServerVersion: Codable, Comparable, Sendable {
 
     /// The oldest Immich server this app supports.
     public static let minimumSupported = ServerVersion(major: 3, minor: 0, patch: 0)
+
+    /// `major.minor.patch`, for example "3.4.3".
+    public var description: String { "\(major).\(minor).\(patch)" }
 
     public static func < (lhs: ServerVersion, rhs: ServerVersion) -> Bool {
         (lhs.major, lhs.minor, lhs.patch) < (rhs.major, rhs.minor, rhs.patch)

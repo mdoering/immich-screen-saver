@@ -1,0 +1,290 @@
+import Foundation
+import ImmichKit
+import SaverCore
+import Synchronization
+import Testing
+import TestSupport
+
+@testable import SaverUI
+
+private final class MemorySettingsStore: SettingsStore {
+    private let stored: Mutex<SaverSettings>
+    private let saves = Mutex(0)
+
+    init(_ settings: SaverSettings = SaverSettings()) {
+        stored = Mutex(settings)
+    }
+
+    var saveCount: Int { saves.withLock { $0 } }
+    func load() -> SaverSettings { stored.withLock { $0 } }
+    func save(_ settings: SaverSettings) {
+        stored.withLock { $0 = settings }
+        saves.withLock { $0 += 1 }
+    }
+}
+
+private final class MemorySecretStore: SecretStore {
+    private let key: Mutex<String?>
+
+    init(_ key: String? = nil) {
+        self.key = Mutex(key)
+    }
+
+    func apiKey() -> String? { key.withLock { $0 } }
+    func setAPIKey(_ key: String?) { self.key.withLock { $0 = key } }
+}
+
+@MainActor
+private final class FakeCache: CacheControlling {
+    var bytes: Int64 = 1_500_000_000
+    var clearCount = 0
+
+    func usageBytes() async -> Int64 { bytes }
+    func clear() async throws {
+        clearCount += 1
+        bytes = 0
+    }
+}
+
+@MainActor
+private struct Rig {
+    let store: MemorySettingsStore
+    let secrets: MemorySecretStore
+    let cache = FakeCache()
+    let model: OptionsModel
+    let saved: SavedCounter
+
+    @MainActor final class SavedCounter { var count = 0 }
+
+    init(settings: SaverSettings = SaverSettings(), key: String? = nil, server: StubServer? = nil) {
+        store = MemorySettingsStore(settings)
+        secrets = MemorySecretStore(key)
+        let counter = SavedCounter()
+        saved = counter
+        model = OptionsModel(
+            store: store, secrets: secrets, cache: cache,
+            clientFactory: { endpoint, key in ImmichClient(endpoint: endpoint, apiKey: key, session: stubbedSession()) },
+            onSave: { counter.count += 1 })
+    }
+}
+
+@MainActor
+@Suite struct OptionsModelTests {
+    @Test func saveRejectsMissingURLOrKey() {
+        let rig = Rig()
+        rig.model.serverURLText = ""
+        rig.model.apiKey = "key"
+        #expect(!rig.model.save())
+        #expect(rig.model.validationError != nil)
+
+        rig.model.serverURLText = "https://immich.example.test"
+        rig.model.apiKey = "   "
+        #expect(!rig.model.save())
+        #expect(rig.model.validationError != nil)
+
+        #expect(rig.store.saveCount == 0)
+        #expect(rig.secrets.apiKey() == nil)
+        #expect(rig.saved.count == 0)
+    }
+
+    @Test func saveRejectsNonHTTPScheme() {
+        let rig = Rig()
+        rig.model.apiKey = "key"
+        rig.model.serverURLText = "ftp://x"
+        #expect(!rig.model.save())
+        #expect(rig.model.validationError != nil)
+
+        rig.model.serverURLText = "immich.example.test"
+        #expect(!rig.model.save())
+
+        rig.model.serverURLText = "https://immich.example.test"
+        rig.model.fallbackURLText = "ftp://nas"
+        #expect(!rig.model.save())
+        #expect(rig.store.saveCount == 0)
+    }
+
+    @Test func albumsModeNeedsAnAlbum() {
+        let rig = Rig()
+        rig.model.serverURLText = "https://immich.example.test"
+        rig.model.apiKey = "key"
+        rig.model.useAlbums = true
+        #expect(!rig.model.save())
+        #expect(rig.model.validationError == "Choose at least one album, or show the whole library.")
+
+        rig.model.setSelected(albumID: "a1", true)
+        #expect(rig.model.save())
+        #expect(rig.store.load().albumIDs == ["a1"])
+    }
+
+    @Test func wholeLibraryClearsSelectedAlbums() {
+        var settings = SaverSettings(serverURL: URL(string: "https://immich.example.test"), albumIDs: ["a1"])
+        settings.favoritesOnly = true
+        let rig = Rig(settings: settings, key: "key")
+        #expect(rig.model.useAlbums)
+        rig.model.useAlbums = false
+        #expect(rig.model.save())
+        #expect(rig.store.load().albumIDs.isEmpty)
+        #expect(rig.store.load().favoritesOnly)
+    }
+
+    @Test func connectionMessagesMatchCopy() {
+        let cases: [(ImmichError, String)] = [
+            (
+                .unreachable(underlying: "x"),
+                "Can't reach the server. Check the address and that this Mac can reach it."
+            ),
+            (
+                .insecureTransportBlocked,
+                "This Mac's screen saver can't reach this server address. Use an HTTPS address for your Immich server."
+            ),
+            (.unauthorized, "The API key was rejected."),
+            (.forbidden(permission: "asset.view"), "The API key is missing the \"asset.view\" permission."),
+            (.forbidden(permission: nil), "The API key is missing the \"required\" permission."),
+            (
+                .serverTooOld(ServerVersion(major: 2, minor: 5, patch: 0)),
+                "Immich 2.5.0 is too old. This screen saver needs Immich 3.0 or later."
+            ),
+            (.http(status: 502), "The server answered with error 502."),
+            (.decoding("x"), "The server's answer wasn't understood. Check the address."),
+            (.notConfigured, "Enter the server address and API key."),
+        ]
+        for (error, message) in cases {
+            #expect(OptionsModel.message(for: error) == message)
+        }
+    }
+
+    @Test func successfulTestLoadsAlbums() async {
+        let server = StubServer()
+        server.serve(version: "v4")
+        let rig = Rig()
+        rig.model.serverURLText = server.baseURL.absoluteString
+        rig.model.apiKey = " key "
+
+        let result = await rig.model.testConnection()
+
+        guard case .ok(let version, let count) = result else {
+            Issue.record("expected ok, got \(result)")
+            return
+        }
+        #expect(version >= .minimumSupported)
+        #expect(count == rig.model.albums.count)
+        #expect(count > 0)
+        #expect(rig.model.connectionResult == result)
+        // The key is sent trimmed, and the authenticated album call proves it works.
+        #expect(server.requests.contains { $0.path == "/api/albums" && $0.header("x-api-key") == "key" })
+    }
+
+    @Test func rejectedKeyFailsTheTest() async {
+        let server = StubServer()
+        server.serve(version: "v4")
+        server.respond("/api/albums", status: 401, json: #"{"message":"Invalid API key"}"#)
+        server.respond("/api/albums?shared=true", status: 401, json: #"{"message":"Invalid API key"}"#)
+        let rig = Rig()
+        rig.model.serverURLText = server.baseURL.absoluteString
+        rig.model.apiKey = "bad"
+
+        let result = await rig.model.testConnection()
+
+        #expect(result == .failed(message: "The API key was rejected."))
+        #expect(rig.model.albums.isEmpty)
+    }
+
+    @Test func unreachableServerFailsTheTest() async {
+        let server = StubServer()
+        server.fail("/api/server/version", code: .cannotConnectToHost)
+        let rig = Rig()
+        rig.model.serverURLText = server.baseURL.absoluteString
+        rig.model.apiKey = "key"
+
+        let result = await rig.model.testConnection()
+
+        #expect(
+            result == .failed(message: "Can't reach the server. Check the address and that this Mac can reach it."))
+    }
+
+    @Test func testWithoutAddressOrKeyAsksForThem() async {
+        let rig = Rig()
+        let result = await rig.model.testConnection()
+        #expect(result == .failed(message: "Enter the server address and API key."))
+    }
+
+    @Test func savePersistsSettingsAndKeySeparately() throws {
+        let rig = Rig()
+        rig.model.serverURLText = " https://immich.example.test "
+        rig.model.fallbackURLText = "http://192.168.1.5:2283"
+        rig.model.apiKey = "  s3cret-key  "
+        rig.model.settings.secondsPerPhoto = 30
+        rig.model.settings.cacheLimitBytes = 5_000_000_000
+
+        #expect(rig.model.save())
+
+        #expect(rig.model.validationError == nil)
+        #expect(rig.saved.count == 1)
+        #expect(rig.secrets.apiKey() == "s3cret-key")
+        let stored = rig.store.load()
+        #expect(stored.serverURL == URL(string: "https://immich.example.test"))
+        #expect(stored.fallbackURL == URL(string: "http://192.168.1.5:2283"))
+        #expect(stored.secondsPerPhoto == 30)
+        #expect(stored.cacheLimitBytes == 5_000_000_000)
+        let json = String(decoding: try JSONEncoder().encode(stored), as: UTF8.self)
+        #expect(!json.contains("s3cret-key"))
+    }
+
+    @Test func emptyFallbackIsStoredAsNone() {
+        let rig = Rig(settings: SaverSettings(fallbackURL: URL(string: "http://old.example.test")))
+        rig.model.serverURLText = "https://immich.example.test"
+        rig.model.fallbackURLText = "  "
+        rig.model.apiKey = "key"
+        #expect(rig.model.save())
+        #expect(rig.store.load().fallbackURL == nil)
+    }
+
+    @Test func miniMapIsForcedOffWhenInfoLineOff() {
+        let rig = Rig()
+        rig.model.serverURLText = "https://immich.example.test"
+        rig.model.apiKey = "key"
+        rig.model.settings.showInfoLine = false
+        rig.model.settings.showMiniMap = true
+
+        #expect(rig.model.save())
+
+        #expect(rig.store.load().showInfoLine == false)
+        #expect(rig.store.load().showMiniMap == false)
+    }
+
+    @Test func modelStartsFromStoredValues() {
+        let settings = SaverSettings(
+            serverURL: URL(string: "https://immich.example.test"), fallbackURL: URL(string: "http://nas:2283"))
+        let rig = Rig(settings: settings, key: "stored")
+        #expect(rig.model.serverURLText == "https://immich.example.test")
+        #expect(rig.model.fallbackURLText == "http://nas:2283")
+        #expect(rig.model.apiKey == "stored")
+        #expect(!rig.model.useAlbums)
+    }
+
+    @Test func cacheUsageAndClear() async {
+        let rig = Rig()
+        await rig.model.refreshCacheUsage()
+        #expect(rig.model.cacheUsageText == ByteCountFormatter.string(fromByteCount: 1_500_000_000, countStyle: .file))
+        await rig.model.clearCache()
+        #expect(rig.cache.clearCount == 1)
+        #expect(rig.model.cacheUsageText == ByteCountFormatter.string(fromByteCount: 0, countStyle: .file))
+    }
+
+    @Test func cacheLimitChoicesAreDecimalAndKeepACustomStoredLimit() {
+        #expect(OptionsModel.cacheLimitChoices == [500_000_000, 1_000_000_000, 2_000_000_000, 5_000_000_000, 10_000_000_000])
+        let rig = Rig(settings: SaverSettings(cacheLimitBytes: 3_000_000_000))
+        #expect(rig.model.cacheLimitOptions.contains(3_000_000_000))
+        #expect(rig.model.cacheLimitOptions.count == 6)
+    }
+
+    @Test func homeSearchUsesTheInjectedSearcher() async {
+        let model = OptionsModel(
+            store: MemorySettingsStore(), secrets: MemorySecretStore(), cache: FakeCache(),
+            clientFactory: { ImmichClient(endpoint: $0, apiKey: $1) }, onSave: {},
+            homeSearch: { query in [HomeLocation(latitude: 1, longitude: 2, label: query)] })
+        let found = await model.searchHome("  Berlin ")
+        #expect(found == [HomeLocation(latitude: 1, longitude: 2, label: "Berlin")])
+        #expect(await model.searchHome("   ").isEmpty)
+    }
+}

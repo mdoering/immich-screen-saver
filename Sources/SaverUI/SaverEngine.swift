@@ -38,6 +38,9 @@ public final class SaverEngine {
     static let kenBurnsMaxZoom = 1.15
 
     static let notConfiguredMessage = "Open Options to connect to your Immich server."
+    /// Shown by the engine on screen and by the Options sheet next to the address field.
+    static let insecureTransportMessage =
+        "This Mac's screen saver can't reach this server address. Use an HTTPS address for your Immich server."
     static let offlineMessage = "Can't reach your Immich server. Retrying…"
     static let noPhotosMessage = "No photos to show. Check the albums and favorites filter in Options."
 
@@ -80,8 +83,9 @@ public final class SaverEngine {
         let loop: Task<Void, Never>
     }
 
-    private let settingsStore: any SettingsStore
-    private let secretStore: any SecretStore
+    /// The stores this engine reads; the Options sheet edits the same ones.
+    public let settingsStore: any SettingsStore
+    public let secretStore: any SecretStore
     private let cacheDirectory: URL
     private let supportDirectory: URL
     private let clientFactory: @Sendable (ServerEndpoint, String) -> ImmichClient
@@ -197,6 +201,33 @@ public final class SaverEngine {
         }
     }
 
+    // MARK: Cache control
+
+    private var mainCacheDirectory: URL {
+        cacheDirectory.appending(path: "main", directoryHint: .isDirectory)
+    }
+
+    /// Bytes in the main saver's photo cache: the running pipeline's cache, or the one on disk.
+    public func usageBytes() async -> Int64 {
+        if let parts = pipelines[false]?.parts { return await parts.value.cache.usageBytes }
+        return await ImageCache(directory: mainCacheDirectory, limitBytes: settingsStore.load().cacheLimitBytes)
+            .usageBytes
+    }
+
+    /// Deletes every cached photo of the main saver. Running screens are detached first, so nothing writes
+    /// to the cache meanwhile, and re-attached afterwards: they rebuild their pipeline and refill the cache.
+    public func clear() async throws {
+        let running = attachments.filter { !$0.value.isPreview }
+        for screen in running.keys { detach(screen: screen) }
+        await waitUntilStopped()
+        defer {
+            for (screen, attachment) in running where attachments[screen] == nil {
+                attach(screen: screen, controller: attachment.controller, isPreview: false)
+            }
+        }
+        try await ImageCache(directory: mainCacheDirectory, limitBytes: settingsStore.load().cacheLimitBytes).clear()
+    }
+
     /// Waits until every detached screen's loop has returned and its photo is released, and every torn down
     /// pipeline has persisted its state.
     public func waitUntilStopped() async {
@@ -224,7 +255,8 @@ public final class SaverEngine {
         let client = clientFactory(endpoint, apiKey)
         let source = SelectionSource(client: client, albumIDs: settings.albumIDs, favoritesOnly: settings.favoritesOnly)
         let config = PartsConfig(
-            cacheDirectory: cacheDirectory.appending(path: isPreview ? "preview" : "main", directoryHint: .isDirectory),
+            cacheDirectory: isPreview
+                ? cacheDirectory.appending(path: "preview", directoryHint: .isDirectory) : mainCacheDirectory,
             cacheLimit: isPreview ? Self.previewCacheLimit : settings.cacheLimitBytes,
             historyURL: supportDirectory.appending(path: isPreview ? "history-preview.json" : "history.json"),
             sourceKey: settings.sourceKey,
@@ -406,9 +438,9 @@ public final class SaverEngine {
     static func message(for error: ImmichError) -> String {
         switch error {
         case .insecureTransportBlocked:
-            "This Mac's screen saver can't reach this server address. Use an HTTPS address for your Immich server."
+            insecureTransportMessage
         case .serverTooOld(let version):
-            "Immich \(version.major).\(version.minor).\(version.patch) is too old. "
+            "Immich \(version) is too old. "
                 + "This screen saver needs Immich 3.0 or later."
         case .unauthorized:
             "Your Immich server rejected the API key. Open Options to enter a valid key."

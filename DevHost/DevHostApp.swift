@@ -6,16 +6,14 @@ import ScreenSaver
 /// Development host: shows the saver view in one window per screen so it can be iterated on without
 /// installing the bundle.
 ///
-/// Settings and the API key come from DevHost's own defaults domain (never the installed saver's). Until the
-/// Options sheet exists, set them with:
-///
-///     defaults write io.github.mdoering.ImmichScreenSaver.DevHost settings.v1 '{"serverURL":"https://…"}'
-///     defaults write io.github.mdoering.ImmichScreenSaver.DevHost apiKey '<key>'
+/// Settings and the API key come from DevHost's own defaults domain (never the installed saver's). Edit them
+/// in the Settings window (Cmd-,), which shows the same Options form as the saver.
 @main
 @MainActor
 final class DevHostApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var windows: [NSWindow] = []
     private var isTerminating = false
+    private var settingsWindow: NSWindow?
 
     static func main() {
         let app = NSApplication.shared
@@ -31,6 +29,8 @@ final class DevHostApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let defaults = UserDefaults.standard
         SaverEngine.configureShared(
             settingsStore: DefaultsSettingsStore(defaults: defaults), secretStore: DefaultsSecretStore(defaults: defaults))
+
+        installMenu()
 
         for screen in NSScreen.screens {
             let size = NSSize(width: screen.frame.width / 2, height: screen.frame.height / 2)
@@ -56,6 +56,34 @@ final class DevHostApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             view.startAnimation()
             windows.append(window)
         }
+    }
+
+    private func installMenu() {
+        let main = NSMenu()
+        let appItem = NSMenuItem()
+        main.addItem(appItem)
+        let appMenu = NSMenu()
+        appItem.submenu = appMenu
+        let settings = NSMenuItem(title: "Settings…", action: #selector(showSettings), keyEquivalent: ",")
+        settings.target = self
+        appMenu.addItem(settings)
+        appMenu.addItem(.separator())
+        appMenu.addItem(
+            NSMenuItem(title: "Quit DevHost", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+        NSApp.mainMenu = main
+    }
+
+    /// The Options form in an ordinary window; saving applies to the running slideshows.
+    @objc private func showSettings() {
+        if let settingsWindow, settingsWindow.isVisible {
+            settingsWindow.makeKeyAndOrderFront(nil)
+            return
+        }
+        let window = OptionsWindowController.makeSheetWindow(for: .shared)
+        window.styleMask = [.titled, .closable]
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        settingsWindow = window
     }
 
     func windowWillClose(_ notification: Notification) {

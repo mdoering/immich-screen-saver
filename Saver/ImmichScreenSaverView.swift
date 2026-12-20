@@ -41,8 +41,8 @@ final class ImmichScreenSaverView: ScreenSaverView {
 
     override var hasConfigureSheet: Bool { true }
 
-    /// Options arrive in Task 13.
-    override var configureSheet: NSWindow? { nil }
+    /// A fresh Options window on every call.
+    override var configureSheet: NSWindow? { OptionsWindowController.makeSheetWindow(for: .shared) }
 
     override func animateOneFrame() {}
 
