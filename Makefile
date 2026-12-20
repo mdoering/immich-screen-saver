@@ -1,10 +1,14 @@
 PROJECT := ImmichScreenSaver.xcodeproj
 BUILD_DIR := build
 
-.PHONY: test project saver devhost install probe
+.PHONY: test integration project saver devhost install probe
 
 test:
 	swift test
+
+# Starts throwaway Immich v3 and v4 stacks in Docker, seeds them, runs the IntegrationTests, tears down.
+integration:
+	scripts/integration.sh
 
 project:
 	xcodegen generate

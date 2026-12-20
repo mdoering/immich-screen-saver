@@ -1,0 +1,99 @@
+# Throwaway Immich stacks for `make integration` (scripts/integration.sh). Not for real use.
+#
+# Two profiles, each run as its own compose project so the stacks never share a network or volumes:
+#   docker compose -f docker/compose.yml -p immich-it-v3 --profile v3 up -d   # v3.4.3 on 127.0.0.1:2284
+#   docker compose -f docker/compose.yml -p immich-it-v4 --profile v4 up -d   # v4.0.0 on 127.0.0.1:2283
+#
+# The Postgres and Valkey images (with digests), the Postgres environment, shm_size and the Valkey healthcheck
+# are copied from each release's official docker/docker-compose.yml:
+#   https://raw.githubusercontent.com/immich-app/immich/v3.4.3/docker/docker-compose.yml
+#   https://raw.githubusercontent.com/immich-app/immich/v4.0.0/docker/docker-compose.yml
+# Differences from those files: no machine-learning container (IMMICH_MACHINE_LEARNING_ENABLED=false), named
+# volumes instead of bind mounts (no /etc/localtime, TZ=Etc/UTC instead), host ports bound to 127.0.0.1 only,
+# and no restart policy: the server waits for healthy Postgres and Valkey instead.
+#
+# Settings come from docker/.env (copy docker/.env.example); the defaults below match .env.example.
+
+x-server-env: &server-env
+  DB_USERNAME: ${DB_USERNAME:-postgres}
+  DB_PASSWORD: ${DB_PASSWORD:-postgres}
+  DB_DATABASE_NAME: ${DB_DATABASE_NAME:-immich}
+  IMMICH_MACHINE_LEARNING_ENABLED: 'false'
+  TZ: Etc/UTC
+
+x-database-env: &database-env
+  POSTGRES_PASSWORD: ${DB_PASSWORD:-postgres}
+  POSTGRES_USER: ${DB_USERNAME:-postgres}
+  POSTGRES_DB: ${DB_DATABASE_NAME:-immich}
+  POSTGRES_INITDB_ARGS: '--data-checksums'
+
+x-redis-healthcheck: &redis-healthcheck
+  test: redis-cli ping | grep -q PONG || exit 1
+
+services:
+  # ---- v3.4.3 ----
+  server-v3:
+    profiles: [v3]
+    image: ghcr.io/immich-app/immich-server:v3.4.3
+    environment:
+      <<: *server-env
+      DB_HOSTNAME: database-v3
+      REDIS_HOSTNAME: redis-v3
+    volumes:
+      - uploads-v3:/data
+    ports:
+      - '127.0.0.1:${IMMICH_IT_V3_PORT:-2284}:2283'
+    depends_on:
+      redis-v3: {condition: service_healthy}
+      database-v3: {condition: service_healthy}
+
+  redis-v3:
+    profiles: [v3]
+    image: docker.io/valkey/valkey:9@sha256:418652cfb58ef879d4978c33553735d7147016032d5aefaa14c828e611eb9dfd
+    healthcheck: *redis-healthcheck
+
+  database-v3:
+    profiles: [v3]
+    image: ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0@sha256:bcf63357191b76a916ae5eb93464d65c07511da41e3bf7a8416db519b40b1c23
+    environment: *database-env
+    volumes:
+      - pgdata-v3:/var/lib/postgresql/data
+    shm_size: 128mb
+
+  # ---- v4.0.0 ----
+  server-v4:
+    profiles: [v4]
+    image: ghcr.io/immich-app/immich-server:v4.0.0
+    environment:
+      <<: *server-env
+      DB_HOSTNAME: database-v4
+      REDIS_HOSTNAME: redis-v4
+    volumes:
+      - uploads-v4:/data
+      # New in v4's official compose file (a bind mount of ./cache there).
+      - cache-v4:/cache
+    ports:
+      - '127.0.0.1:${IMMICH_IT_V4_PORT:-2283}:2283'
+    depends_on:
+      redis-v4: {condition: service_healthy}
+      database-v4: {condition: service_healthy}
+
+  redis-v4:
+    profiles: [v4]
+    image: docker.io/valkey/valkey:9@sha256:3add1a336a920ea54770a001ab6feb3da5fceea96a40373a3a2cd469b815f0b7
+    healthcheck: *redis-healthcheck
+
+  database-v4:
+    profiles: [v4]
+    image: ghcr.io/immich-app/postgres:19-vectorchord1.5.0@sha256:863f1c5e9c787db7f8f3e3317eec2207d64d56e4798ef66b5cc7462f11e5cef4
+    environment: *database-env
+    volumes:
+      - pgdata-v4:/var/lib/postgresql/data
+    shm_size: 128mb
+
+volumes:
+  uploads-v3:
+  pgdata-v3:
+  uploads-v4:
+  cache-v4:
+  pgdata-v4:

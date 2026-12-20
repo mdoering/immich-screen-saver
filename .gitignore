@@ -8,3 +8,4 @@ build/
 *.xcodeproj/
 .build/
 .swiftpm/
+docker/.env
