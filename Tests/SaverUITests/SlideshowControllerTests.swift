@@ -80,10 +80,11 @@ final class SlideshowControllerTests {
     /// and the bottom half blue; `bare` leaves out date and place, so there is no info line text.
     private func makeItem(
         id: String, latitude: Double? = nil, longitude: Double? = nil, city: String? = "Lisbon",
-        twoTone: Bool = false, bare: Bool = false
+        twoTone: Bool = false, bare: Bool = false, size: (width: Int, height: Int)? = nil
     ) throws -> PhotoItem {
-        let width = twoTone ? 32 : 8
-        let height = twoTone ? 32 : 6
+        // 16:9 like the test screens, so the photo fills the screen with Ken Burns unless `size` says otherwise.
+        let width = size?.width ?? (twoTone ? 32 : 16)
+        let height = size?.height ?? (twoTone ? 18 : 9)
         let ctx = try #require(
             CGContext(
                 data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
@@ -495,7 +496,7 @@ final class SlideshowControllerTests {
         let host = makeHost()
         var screens: [CGSize] = []
         let controller = SlideshowController(
-            hostLayer: host, screenPixelSize: CGSize(width: 1920, height: 1200), showsOverlay: false)
+            hostLayer: host, screenPixelSize: CGSize(width: 3840, height: 2160), showsOverlay: false)
         controller.planner = { image, screen, _ in
             screens.append(screen)
             let unit = CGRect(x: 0, y: 0, width: 1, height: 1)
@@ -504,7 +505,36 @@ final class SlideshowControllerTests {
         await controller.show(try makeItem(id: "a"), settings: SaverSettings())
         host.bounds = .zero
         await controller.show(try makeItem(id: "b"), settings: SaverSettings())
-        #expect(screens == [CGSize(width: 160, height: 90), CGSize(width: 1920, height: 1200)])
+        #expect(screens == [CGSize(width: 160, height: 90), CGSize(width: 3840, height: 2160)])
+    }
+
+    @Test func photoOfAnotherShapeIsShownWholeAndGrowsToFit() async throws {
+        let host = makeHost()
+        let controller = SlideshowController(
+            hostLayer: host, screenPixelSize: CGSize(width: 1920, height: 1080), showsOverlay: false)
+        var planned = false
+        controller.planner = { _, _, _ in
+            planned = true
+            let unit = CGRect(x: 0, y: 0, width: 1, height: 1)
+            return KenBurnsPlan(start: unit, end: unit)
+        }
+        // A portrait photo on a landscape screen.
+        await controller.show(try makeItem(id: "tall", size: (9, 16)), settings: SaverSettings(secondsPerPhoto: 10))
+        let layer = try #require(host.sublayers?.last)
+        #expect(!planned, "no crop is planned for a photo shown whole")
+        #expect(layer.contentsGravity == .resizeAspect)
+        #expect(layer.contentsRect == CGRect(x: 0, y: 0, width: 1, height: 1))
+        let move = try #require(layer.animation(forKey: SlideshowController.kenBurnsKey) as? CAKeyframeAnimation)
+        #expect(move.keyPath == "transform.scale")
+        let scales = try #require(move.values as? [Double])
+        #expect(scales == [SlideshowController.wholePhotoStartScale, 1, 1], "grows to fit, never past it")
+        let keyTimes = try #require(move.keyTimes).map(\.doubleValue)
+        #expect(abs(keyTimes[1] - 11.5 / (11.5 + SlideScheduler.lateHeadroom)) < 1e-9)
+
+        // A 4:3 landscape photo on the 16:9 screen is shown whole too.
+        await controller.show(try makeItem(id: "four-three", size: (8, 6)), settings: SaverSettings(secondsPerPhoto: 10))
+        #expect(host.sublayers?.last?.contentsGravity == .resizeAspect)
+        #expect(!planned)
     }
 
     @Test func previewModeShowsNoInfoLineAndAsksForNoMap() async throws {

@@ -4,7 +4,7 @@ A native macOS screen saver that shows the photos of your self-hosted [Immich](h
 
 <!-- screenshot: add after first real run -->
 
-- Full-screen photos with a slow Ken Burns zoom and pan, crossfading from one photo to the next.
+- Photos crossfade from one to the next. A photo with the screen's shape fills it with a slow Ken Burns zoom and pan; any other photo (portrait, 4:3, 3:2, panorama) is shown whole on black, growing gently until it fits the screen, so nothing is cut off.
 - Every display runs on its own, and the displays take turns: with two screens at 10 s per photo, one of them changes every 5 s.
 - Random order that does not repeat. What has been shown is remembered between sessions, and each screen shows a different photo (unless your selection has fewer photos than screens).
 - Photos only. Videos, archived photos, Locked Folder photos and trashed photos are never shown.
@@ -78,7 +78,7 @@ Tested on macOS 26 from inside the screen saver host (details in [docs/host-find
 
 - Photos are drawn at random from the whole library or the selected albums (weighted by album size), always as `IMAGE` assets in the timeline: no videos, archived, locked or trashed photos.
 - A photo is not repeated until a large part of the pool has been shown.
-- Each photo is downloaded at the sharpest size that makes sense for its screen (up to the Ken Burns zoom), downscaled locally and cached. The loader tries `fullsize`, then the original, then the preview. A default Immich server has no separate fullsize files and answers the `fullsize` request with a redirect (302) to the original; the saver follows it. Redirects are followed only within your server (same host and port, or from `http` to `https`), so the API key never goes to another host.
+- Each photo is downloaded at the sharpest size that makes sense for its screen (up to the Ken Burns zoom for a photo that fills the screen, just fitting it for one shown whole), downscaled locally and cached. The loader tries `fullsize`, then the original, then the preview. A default Immich server has no separate fullsize files and answers the `fullsize` request with a redirect (302) to the original; the saver follows it. Redirects are followed only within your server (same host and port, or from `http` to `https`), so the API key never goes to another host.
 - In the System Settings preview the saver shows photos with Ken Burns but no info line, and does not prefetch.
 
 ## Offline cache and history

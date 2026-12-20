@@ -248,9 +248,8 @@ public final class SlideshowController {
         // Plan for the shape actually on screen (the preview, a resized view); the pixel size is the fallback.
         let bounds = hostLayer.bounds.size
         let screen = bounds.width > 0 && bounds.height > 0 ? bounds : screenPixelSize
-        let plan = planner(CGSize(width: image.width, height: image.height), screen, item.metadata.faces)
-        let start = Self.contentsRectFromPlan(plan.start)
-        let end = Self.contentsRectFromPlan(plan.end)
+        let photoSize = CGSize(width: image.width, height: image.height)
+        let showsWhole = PhotoSizing.showsWhole(photo: photoSize, screen: screen)
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -266,11 +265,23 @@ public final class SlideshowController {
         layer.frame = hostLayer.bounds
         layer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
         layer.contentsGravity = .resize
-        let move = Self.kenBurnsAnimation(
-            from: start, to: end, planned: scheduler.plannedMoveDuration, total: scheduler.animationDuration)
+        let move: CAAnimation
         layer.contents = image
-        layer.contentsRect = Self.lateTail(from: start, to: end, planned: scheduler.plannedMoveDuration,
-                                           extra: scheduler.animationDuration - scheduler.plannedMoveDuration)
+        if showsWhole {
+            // A photo whose shape differs from the screen's is shown whole on black, growing gently until it
+            // fits the screen exactly, so it still moves but is never cut off.
+            layer.contentsGravity = .resizeAspect
+            layer.contentsRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+            move = Self.wholePhotoAnimation(planned: scheduler.plannedMoveDuration, total: scheduler.animationDuration)
+        } else {
+            let plan = planner(photoSize, screen, item.metadata.faces)
+            let start = Self.contentsRectFromPlan(plan.start)
+            let end = Self.contentsRectFromPlan(plan.end)
+            layer.contentsRect = Self.lateTail(from: start, to: end, planned: scheduler.plannedMoveDuration,
+                                               extra: scheduler.animationDuration - scheduler.plannedMoveDuration)
+            move = Self.kenBurnsAnimation(
+                from: start, to: end, planned: scheduler.plannedMoveDuration, total: scheduler.animationDuration)
+        }
         layer.opacity = 1
 
         layer.add(move, forKey: Self.kenBurnsKey)
@@ -310,6 +321,24 @@ public final class SlideshowController {
         let extra = max(total - planned, 0)
         let tail = lateTail(from: start, to: end, planned: planned, extra: extra)
         animation.values = [NSValue(rect: start), NSValue(rect: end), NSValue(rect: tail)]
+        let split = total > 0 ? min(max(planned / total, 0), 1) : 1
+        animation.keyTimes = [0, NSNumber(value: split), 1]
+        animation.calculationMode = .linear
+        animation.timingFunction = CAMediaTimingFunction(name: .linear)
+        animation.duration = total
+        animation.fillMode = .forwards
+        animation.isRemovedOnCompletion = false
+        return animation
+    }
+
+    /// How small a photo shown whole starts, relative to fitting the screen exactly.
+    nonisolated static let wholePhotoStartScale = 0.94
+
+    /// The move of a photo shown whole: it grows from `wholePhotoStartScale` to exactly fitting the screen over
+    /// `planned` seconds, then holds (growing further would cut it off).
+    nonisolated static func wholePhotoAnimation(planned: Double, total: Double) -> CAKeyframeAnimation {
+        let animation = CAKeyframeAnimation(keyPath: "transform.scale")
+        animation.values = [wholePhotoStartScale, 1.0, 1.0]
         let split = total > 0 ? min(max(planned / total, 0), 1) : 1
         animation.keyTimes = [0, NSNumber(value: split), 1]
         animation.calculationMode = .linear
