@@ -46,8 +46,13 @@ private final class FakeFetcher: ImageFetching, @unchecked Sendable {
     private var faceCalls = 0
     let responses: [String: Response]  // keyed by variant name
     let faceBoxes: [FaceBox]
+    let faceError: (any Error)?
 
-    init(fullsize: Response, original: Response, preview: Response, faceBoxes: [FaceBox] = []) {
+    init(
+        fullsize: Response, original: Response, preview: Response, faceBoxes: [FaceBox] = [],
+        faceError: (any Error)? = nil
+    ) {
+        self.faceError = faceError
         responses = ["fullsize": fullsize, "original": original, "preview": preview]
         self.faceBoxes = faceBoxes
     }
@@ -71,6 +76,7 @@ private final class FakeFetcher: ImageFetching, @unchecked Sendable {
 
     func faces(assetID: String) async throws -> [FaceBox] {
         lock.withLock { faceCalls += 1 }
+        if let faceError { throw faceError }
         return faceBoxes
     }
 }
@@ -158,6 +164,52 @@ private func loader(_ fetcher: FakeFetcher, dir: URL) -> (ImageLoader, ImageCach
             _ = try await loader.load(Asset(id: "x"), sourceKey: "K", maxPixelSize: 400, wantFaces: false)
         }
         #expect(fetcher.variants == [.fullsize])
+    }
+
+    @Test func urlSessionCancellationStopsFallback() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fetcher = FakeFetcher(
+            fullsize: .failure(URLError(.cancelled)),
+            original: .data(makeJPEG(width: 100, height: 100)),
+            preview: .data(makeJPEG(width: 100, height: 100)))
+        let (loader, _) = loader(fetcher, dir: dir)
+
+        await #expect(throws: CancellationError.self) {
+            _ = try await loader.load(Asset(id: "x"), sourceKey: "K", maxPixelSize: 400, wantFaces: false)
+        }
+        #expect(fetcher.variants == [.fullsize])
+    }
+
+    @Test(arguments: [0, 1])
+    func cancelledFacesFetchPropagatesAndStoresNothing(kind: Int) async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let image = makeJPEG(width: 300, height: 300)
+        let error: any Error = kind == 0 ? CancellationError() : URLError(.cancelled)
+        let fetcher = FakeFetcher(
+            fullsize: .data(image), original: .data(image), preview: .data(image), faceError: error)
+        let (loader, cache) = loader(fetcher, dir: dir)
+
+        await #expect(throws: CancellationError.self) {
+            _ = try await loader.load(
+                Asset(id: "p", width: 3000, height: 4000), sourceKey: "K", maxPixelSize: 300, wantFaces: true)
+        }
+        #expect(fetcher.faceCallCount == 1)
+        #expect(await cache.count == 0)
+    }
+
+    @Test func failingFacesFetchStillShowsPhoto() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let image = makeJPEG(width: 300, height: 300)
+        let fetcher = FakeFetcher(
+            fullsize: .data(image), original: .data(image), preview: .data(image),
+            faceError: ImmichError.http(status: 500))
+        let (loader, _) = loader(fetcher, dir: dir)
+        let item = try await loader.load(
+            Asset(id: "p", width: 3000, height: 4000), sourceKey: "K", maxPixelSize: 300, wantFaces: true)
+        #expect(item.metadata.faces.isEmpty)
     }
 
     @Test func servesFromCacheWithoutFetching() async throws {

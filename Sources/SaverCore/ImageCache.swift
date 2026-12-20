@@ -36,6 +36,9 @@ public actor ImageCache {
         self.photosDirectory = directory.appending(path: "photos", directoryHint: .isDirectory)
         self.indexURL = directory.appending(path: "index.json")
         self.limitBytes = limitBytes
+        var entries: [String: Entry] = [:]
+        var total: Int64 = 0
+        var lastStamp: Double = 0
         if let data = try? Data(contentsOf: indexURL),
             let index = try? JSONDecoder().decode(Index.self, from: data)
         {
@@ -48,6 +51,10 @@ public actor ImageCache {
                 lastStamp = max(lastStamp, entry.lastUsed)
             }
         }
+        Self.reclaimOrphans(in: photosDirectory, entries: &entries, total: &total)
+        self.entries = entries
+        self.total = total
+        self.lastStamp = lastStamp
     }
 
     public var usageBytes: Int64 { total }
@@ -120,7 +127,7 @@ public actor ImageCache {
         if entry.attachments.contains(name) {
             // Replacing: the old size is unknown here, so recompute from disk below.
             total -= entry.size
-            entry.size = Self.fileSizes(of: files(for: assetID, entry: entry))
+            entry.size = Self.fileSizes(of: Self.files(for: assetID, entry: entry, in: photosDirectory))
             total += entry.size
         } else {
             entry.attachments.append(name)
@@ -153,7 +160,7 @@ public actor ImageCache {
         }
     }
 
-    private func files(for id: String, entry: Entry) -> [URL] {
+    private static func files(for id: String, entry: Entry, in photosDirectory: URL) -> [URL] {
         var urls = [
             photosDirectory.appending(path: "\(id).\(entry.fileExtension)"),
             photosDirectory.appending(path: "\(id).json"),
@@ -162,13 +169,54 @@ public actor ImageCache {
         return urls
     }
 
+    /// The item for `id`, or nil. An entry whose image or metadata file has vanished is dropped.
     private func loadItem(id: String) -> PhotoItem? {
-        guard let entry = entries[id],
+        guard let entry = entries[id] else { return nil }
+        let imageURL = photosDirectory.appending(path: "\(id).\(entry.fileExtension)")
+        guard FileManager.default.fileExists(atPath: imageURL.path),
             let data = try? Data(contentsOf: photosDirectory.appending(path: "\(id).json")),
             let metadata = try? JSONDecoder().decode(PhotoMetadata.self, from: data)
-        else { return nil }
-        return PhotoItem(
-            metadata: metadata, fileURL: photosDirectory.appending(path: "\(id).\(entry.fileExtension)"))
+        else {
+            remove(id)
+            markDirty()
+            return nil
+        }
+        return PhotoItem(metadata: metadata, fileURL: imageURL)
+    }
+
+    /// Deletes files in `photos/` that no index entry accounts for. A photo whose image and
+    /// metadata JSON are both present but whose index entry is missing (a crash inside the
+    /// index write throttle, or a lost index) is re-indexed as the least recently used item.
+    private static func reclaimOrphans(in photosDirectory: URL, entries: inout [String: Entry], total: inout Int64) {
+        let fileManager = FileManager.default
+        guard let names = try? fileManager.contentsOfDirectory(atPath: photosDirectory.path) else { return }
+        var known = Set<String>()
+        for (id, entry) in entries { known.formUnion(files(for: id, entry: entry, in: photosDirectory).map(\.lastPathComponent)) }
+
+        var groups: [String: [String]] = [:]
+        for name in names where !known.contains(name) {
+            let id = String(name.prefix { $0 != "." })
+            groups[id, default: []].append(name)
+        }
+        for (id, group) in groups {
+            let json = "\(id).json"
+            let images = group.filter { $0 != json && ["heic", "jpg"].contains(($0 as NSString).pathExtension) }
+            if entries[id] == nil, group.contains(json), images.count == 1,
+                let data = try? Data(contentsOf: photosDirectory.appending(path: json)),
+                let metadata = try? JSONDecoder().decode(PhotoMetadata.self, from: data), metadata.id == id
+            {
+                let attachments = group.filter { $0 != json && $0 != images[0] }
+                let urls = group.map { photosDirectory.appending(path: $0) }
+                let size = fileSizes(of: urls)
+                entries[id] = Entry(
+                    sourceKey: metadata.sourceKey, lastUsed: 0, size: size,
+                    fileExtension: (images[0] as NSString).pathExtension,
+                    attachments: attachments.map { String($0.dropFirst(id.count + 1)) })
+                total += size
+            } else {
+                for name in group { try? fileManager.removeItem(at: photosDirectory.appending(path: name)) }
+            }
+        }
     }
 
     /// A strictly increasing last-used stamp, so quick successive calls still order correctly.
@@ -185,7 +233,7 @@ public actor ImageCache {
     private func remove(_ id: String) {
         guard let entry = entries.removeValue(forKey: id) else { return }
         total -= entry.size
-        for url in files(for: id, entry: entry) { try? FileManager.default.removeItem(at: url) }
+        for url in Self.files(for: id, entry: entry, in: photosDirectory) { try? FileManager.default.removeItem(at: url) }
     }
 
     private func evict(protecting protected: String?) {

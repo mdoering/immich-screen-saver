@@ -36,7 +36,7 @@ public struct ImageLoader: Sendable {
                 let data = try await fetcher.imageData(assetID: asset.id, variant: variant)
                 downscaled = try Downscaler.downscale(data, maxPixelSize: maxPixelSize)
                 break
-            } catch is CancellationError {
+            } catch where Self.isCancellation(error) {
                 throw CancellationError()
             } catch {
                 lastError = error
@@ -46,20 +46,26 @@ public struct ImageLoader: Sendable {
 
         var faces: [CGRect] = []
         if wantFaces, Self.aspectDiffersFromScreen(asset) {
+            try Task.checkCancellation()
             do {
                 faces = try await fetcher.faces(assetID: asset.id).map(\.normalizedRect)
-            } catch is CancellationError {
+            } catch where Self.isCancellation(error) {
                 throw CancellationError()
             } catch {
                 // Faces only refine the Ken Burns target; show the photo without them.
             }
         }
 
+        try Task.checkCancellation()
         let metadata = PhotoMetadata(
             asset: asset, sourceKey: sourceKey, pixelWidth: downscaled.width,
             pixelHeight: downscaled.height, faces: faces)
         return try await cache.store(
             downscaled.data, metadata: metadata, fileExtension: Downscaler.fileExtension(of: downscaled.data))
+    }
+
+    private static func isCancellation(_ error: any Error) -> Bool {
+        error is CancellationError || (error as? URLError)?.code == .cancelled
     }
 
     /// True when the photo's aspect ratio is more than 25% away from 16:10.

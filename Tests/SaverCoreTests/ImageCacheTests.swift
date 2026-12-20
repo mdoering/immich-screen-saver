@@ -14,6 +14,12 @@ private func metadata(_ id: String, key: String = "A") -> PhotoMetadata {
         pixelWidth: 100, pixelHeight: 80, faces: [CGRect(x: 0.1, y: 0.2, width: 0.3, height: 0.4)])
 }
 
+private func indexedIDs(in dir: URL) throws -> Set<String> {
+    let json = try JSONSerialization.jsonObject(with: Data(contentsOf: dir.appending(path: "index.json")))
+    let entries = (json as? [String: Any])?["entries"] as? [String: Any] ?? [:]
+    return Set(entries.keys)
+}
+
 private func blob(_ size: Int) -> Data { Data(repeating: 7, count: size) }
 
 @Suite struct ImageCacheTests {
@@ -149,9 +155,65 @@ private func blob(_ size: Int) -> Data { Data(repeating: 7, count: size) }
         let cache = ImageCache(directory: dir, limitBytes: 1_000_000)
         _ = try await cache.store(blob(100), metadata: metadata("a"))  // first write is immediate
         _ = try await cache.store(blob(100), metadata: metadata("b"))  // within 5 s: deferred
-        #expect(await ImageCache(directory: dir, limitBytes: 1_000_000).count == 1)
+        #expect(try indexedIDs(in: dir) == ["a"])
         try await cache.persist()
-        #expect(await ImageCache(directory: dir, limitBytes: 1_000_000).count == 2)
+        #expect(try indexedIDs(in: dir) == ["a", "b"])
+    }
+
+    @Test func reopenReclaimsStrayFilesAndKeepsUsage() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = ImageCache(directory: dir, limitBytes: 1_000_000)
+        _ = try await cache.store(blob(100), metadata: metadata("a"))
+        let map = try await cache.attach(assetID: "a", file: "map.png", data: blob(20))
+        try await cache.persist()
+        let usage = await cache.usageBytes
+
+        let photos = dir.appending(path: "photos")
+        let strayImage = photos.appending(path: "ghost.heic")  // image without JSON
+        let strayFile = photos.appending(path: "leftover.tmp")
+        try blob(500).write(to: strayImage)
+        try blob(500).write(to: strayFile)
+
+        let reopened = ImageCache(directory: dir, limitBytes: 1_000_000)
+        #expect(!FileManager.default.fileExists(atPath: strayImage.path))
+        #expect(!FileManager.default.fileExists(atPath: strayFile.path))
+        #expect(FileManager.default.fileExists(atPath: map.path))
+        #expect(await reopened.usageBytes == usage)
+        #expect(await reopened.count == 1)
+        #expect(await reopened.item(id: "a") != nil)
+    }
+
+    @Test func reopenReindexesPhotoMissingFromIndex() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = ImageCache(directory: dir, limitBytes: 1_000_000)
+        _ = try await cache.store(blob(100), metadata: metadata("a", key: "K"))
+        _ = try await cache.attach(assetID: "a", file: "map.png", data: blob(20))
+        let usage = await cache.usageBytes
+        try FileManager.default.removeItem(at: dir.appending(path: "index.json"))
+
+        let reopened = ImageCache(directory: dir, limitBytes: 1_000_000)
+        #expect(await reopened.count == 1)
+        #expect(await reopened.usageBytes == usage)
+        #expect(await reopened.randomItem(sourceKey: "K", excluding: [])?.metadata.id == "a")
+        await reopened.setLimit(0)  // the attachment travels with the re-indexed photo
+        #expect(!FileManager.default.fileExists(atPath: dir.appending(path: "photos/a.map.png").path))
+    }
+
+    @Test func missingImageFileDropsEntry() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = ImageCache(directory: dir, limitBytes: 1_000_000)
+        let a = try await cache.store(blob(100), metadata: metadata("a"))
+        _ = try await cache.store(blob(100), metadata: metadata("b"))
+        try FileManager.default.removeItem(at: a.fileURL)
+
+        #expect(await cache.randomItem(sourceKey: "A", excluding: ["b"]) == nil)
+        #expect(await cache.item(id: "a") == nil)
+        #expect(await cache.count == 1)
+        #expect(!FileManager.default.fileExists(atPath: dir.appending(path: "photos/a.json").path))
+        #expect(await cache.item(id: "b") != nil)
     }
 
     @Test func attachedMapIsEvictedWithPhoto() async throws {
