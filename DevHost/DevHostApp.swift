@@ -1,12 +1,21 @@
 import AppKit
+import SaverCore
+import SaverUI
 import ScreenSaver
 
-/// Development host: shows the saver view in one window per screen so it can
-/// be iterated on without installing the bundle.
+/// Development host: shows the saver view in one window per screen so it can be iterated on without
+/// installing the bundle.
+///
+/// Settings and the API key come from DevHost's own defaults domain (never the installed saver's). Until the
+/// Options sheet exists, set them with:
+///
+///     defaults write io.github.mdoering.ImmichScreenSaver.DevHost settings.v1 '{"serverURL":"https://…"}'
+///     defaults write io.github.mdoering.ImmichScreenSaver.DevHost apiKey '<key>'
 @main
 @MainActor
-final class DevHostApp: NSObject, NSApplicationDelegate {
+final class DevHostApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var windows: [NSWindow] = []
+    private var isTerminating = false
 
     static func main() {
         let app = NSApplication.shared
@@ -17,6 +26,12 @@ final class DevHostApp: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // The app's standard defaults are the io.github.mdoering.ImmichScreenSaver.DevHost domain; a suite with
+        // the app's own bundle id would not work. The plain defaults store stands in for the Keychain.
+        let defaults = UserDefaults.standard
+        SaverEngine.configureShared(
+            settingsStore: DefaultsSettingsStore(defaults: defaults), secretStore: DefaultsSecretStore(defaults: defaults))
+
         for screen in NSScreen.screens {
             let size = NSSize(width: screen.frame.width / 2, height: screen.frame.height / 2)
             let origin = NSPoint(
@@ -29,16 +44,46 @@ final class DevHostApp: NSObject, NSApplicationDelegate {
                 defer: false,
                 screen: screen)
             window.title = "Immich Screen Saver (dev)"
+            window.isReleasedWhenClosed = false
             guard let view = ImmichScreenSaverView(frame: NSRect(origin: .zero, size: size), isPreview: false) else {
+                NSLog("DevHost: ImmichScreenSaverView failed to initialise for screen %@", screen.localizedName)
                 continue
             }
             view.autoresizingMask = [.width, .height]
             window.contentView = view
+            window.delegate = self
             window.makeKeyAndOrderFront(nil)
             view.startAnimation()
             windows.append(window)
         }
     }
 
+    func windowWillClose(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        (window.contentView as? ScreenSaverView)?.stopAnimation()
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    /// Stops every slideshow and lets the engine persist history and cache index before quitting.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !isTerminating else { return .terminateNow }
+        isTerminating = true
+        stopAll()
+        Task {
+            await SaverEngine.shared.waitUntilStopped()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        stopAll()
+    }
+
+    private func stopAll() {
+        for window in windows {
+            (window.contentView as? ScreenSaverView)?.stopAnimation()
+        }
+    }
 }

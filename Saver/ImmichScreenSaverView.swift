@@ -1,21 +1,91 @@
 import AppKit
+import SaverCore
+import SaverUI
 import ScreenSaver
 
-/// Principal class of the saver bundle. Placeholder rendering until the
-/// slideshow is wired in.
+/// Principal class of the saver bundle; also compiled into DevHost. All slideshow logic lives in SaverUI:
+/// this view hosts one screen's `SlideshowController` and attaches it to `SaverEngine.shared` while animating.
 @objc(ImmichScreenSaverView)
 final class ImmichScreenSaverView: ScreenSaverView {
-    override func draw(_ rect: NSRect) {
-        NSColor.black.setFill()
-        bounds.fill()
+    /// Screen ids for views without a display number (the preview, or no window yet). Negative, so they never
+    /// collide with a `CGDirectDisplayID`.
+    private static var nextFallbackID = -1
 
-        let text = "Immich Screen Saver" as NSString
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 32),
-            .foregroundColor: NSColor.white,
-        ]
-        let size = text.size(withAttributes: attributes)
-        let origin = NSPoint(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2)
-        text.draw(at: origin, withAttributes: attributes)
+    private var controller: SlideshowController?
+    private var lifecycle: LifecycleGuard?
+    private var attachedScreen: ScreenID?
+
+    override init?(frame: NSRect, isPreview: Bool) {
+        super.init(frame: frame, isPreview: isPreview)
+        wantsLayer = true
+        // Animation is layer-driven; animateOneFrame does nothing.
+        animationTimeInterval = 1.0 / 2
+        guard let layer else { return nil }
+        layer.backgroundColor = NSColor.black.cgColor
+
+        let scale = NSScreen.main?.backingScaleFactor ?? 2
+        let controller = SlideshowController(
+            hostLayer: layer,
+            screenPixelSize: CGSize(width: frame.width * scale, height: frame.height * scale),
+            showsOverlay: !isPreview,
+            mapProvider: SaverEngine.shared.mapProvider { [weak self] in
+                self?.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+            })
+        controller.overlayHost = self
+        self.controller = controller
+    }
+
+    required init?(coder: NSCoder) {
+        nil
+    }
+
+    override var hasConfigureSheet: Bool { true }
+
+    /// Options arrive in Task 13.
+    override var configureSheet: NSWindow? { nil }
+
+    override func animateOneFrame() {}
+
+    override func startAnimation() {
+        super.startAnimation()
+        guard let controller else { return }
+        if let attachedScreen { SaverEngine.shared.detach(screen: attachedScreen) }
+
+        // Photos are fetched for what is on screen: the whole display, or just the preview's thumbnail.
+        let screen = window?.screen
+        if let screen {
+            let scale = screen.backingScaleFactor
+            let size = isPreview ? bounds.size : screen.frame.size
+            controller.screenPixelSize = CGSize(width: size.width * scale, height: size.height * scale)
+        }
+        let id = Self.screenID(of: isPreview ? nil : screen)
+        attachedScreen = id
+
+        if lifecycle == nil {
+            lifecycle = LifecycleGuard(isPreview: isPreview) { [weak self] in self?.detach() }
+        }
+        lifecycle?.cancelPendingExit()
+        SaverEngine.shared.attach(screen: id, controller: controller, isPreview: isPreview)
+    }
+
+    override func stopAnimation() {
+        super.stopAnimation()
+        detach()
+    }
+
+    private func detach() {
+        guard let attachedScreen else { return }
+        self.attachedScreen = nil
+        SaverEngine.shared.detach(screen: attachedScreen)
+    }
+
+    /// The display number of `screen`, or a fresh negative id without one.
+    private static func screenID(of screen: NSScreen?) -> ScreenID {
+        let key = NSDeviceDescriptionKey("NSScreenNumber")
+        if let number = screen?.deviceDescription[key] as? NSNumber {
+            return ScreenID(raw: number.intValue)
+        }
+        defer { nextFallbackID -= 1 }
+        return ScreenID(raw: nextFallbackID)
     }
 }

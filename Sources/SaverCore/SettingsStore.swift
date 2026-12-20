@@ -15,7 +15,8 @@ public struct DefaultsSettingsStore: SettingsStore, @unchecked Sendable {
     }
 
     public func load() -> SaverSettings {
-        guard let data = defaults.data(forKey: Self.key),
+        // A string holds JSON too: that is what `defaults write <domain> settings.v1 '<json>'` stores.
+        guard let data = defaults.data(forKey: Self.key) ?? defaults.string(forKey: Self.key).map({ Data($0.utf8) }),
             let settings = try? JSONDecoder().decode(SaverSettings.self, from: data)
         else { return SaverSettings() }
         return settings

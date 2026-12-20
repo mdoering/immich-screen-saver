@@ -1,0 +1,259 @@
+import CoreGraphics
+import Foundation
+import ImageIO
+import ImmichKit
+import QuartzCore
+import SaverCore
+import Synchronization
+import Testing
+import TestSupport
+import UniformTypeIdentifiers
+
+@testable import SaverUI
+
+private final class MemorySettingsStore: SettingsStore {
+    private let stored: Mutex<SaverSettings>
+
+    init(_ settings: SaverSettings = SaverSettings()) {
+        stored = Mutex(settings)
+    }
+
+    func load() -> SaverSettings { stored.withLock { $0 } }
+    func save(_ settings: SaverSettings) { stored.withLock { $0 = settings } }
+}
+
+private final class MemorySecretStore: SecretStore {
+    private let key: Mutex<String?>
+
+    init(_ key: String? = nil) {
+        self.key = Mutex(key)
+    }
+
+    func apiKey() -> String? { key.withLock { $0 } }
+    func setAPIKey(_ key: String?) { self.key.withLock { $0 = key } }
+}
+
+/// Encodes a small solid image in the given format.
+private func encodedImage(width: Int, height: Int, type: UTType) -> Data {
+    let context = CGContext(
+        data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+        space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
+    context.setFillColor(CGColor(red: 0.2, green: 0.5, blue: 0.8, alpha: 1))
+    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    let data = NSMutableData()
+    let destination = CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil)!
+    CGImageDestinationAddImage(destination, context.makeImage()!, nil)
+    CGImageDestinationFinalize(destination)
+    return data as Data
+}
+
+/// Polls `condition` every 10 ms until it holds or `timeout` passes.
+@MainActor
+private func eventually(timeout: Duration = .seconds(2), _ condition: () async -> Bool) async -> Bool {
+    let deadline = ContinuousClock.now + timeout
+    while ContinuousClock.now < deadline {
+        if await condition() { return true }
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    return await condition()
+}
+
+/// The two image ids in the v4 `random` fixture (the third asset is a video).
+private let fixtureImageIDs = ["22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333"]
+
+@MainActor
+final class SaverEngineTests {
+    private let directory: URL
+    private let server = StubServer()
+
+    init() throws {
+        directory = FileManager.default.temporaryDirectory.appending(path: "SaverEngineTests-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    }
+
+    deinit {
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    private var cacheDirectory: URL { directory.appending(path: "Caches") }
+    private var supportDirectory: URL { directory.appending(path: "Support") }
+
+    /// Serves the v4 fixtures plus a JPEG for every fixture image.
+    private func serveLibrary() {
+        server.serve(version: "v4")
+        let jpeg = encodedImage(width: 16, height: 12, type: .jpeg)
+        for id in fixtureImageIDs {
+            server.respond("/api/assets/\(id)/thumbnail", body: jpeg)
+        }
+    }
+
+    private func makeEngine(configured: Bool = true) -> SaverEngine {
+        let settings = SaverSettings(serverURL: configured ? server.baseURL : nil, secondsPerPhoto: 5)
+        let engine = SaverEngine(
+            settingsStore: MemorySettingsStore(settings),
+            secretStore: MemorySecretStore(configured ? "test-key" : nil),
+            cacheDirectory: cacheDirectory,
+            supportDirectory: supportDirectory,
+            clientFactory: { endpoint, key in ImmichClient(endpoint: endpoint, apiKey: key, session: stubbedSession()) })
+        engine.initialOffsetRange = 0...0.2
+        return engine
+    }
+
+    private func makeController() -> SlideshowController {
+        let layer = CALayer()
+        layer.frame = CGRect(x: 0, y: 0, width: 160, height: 100)
+        return SlideshowController(hostLayer: layer, screenPixelSize: CGSize(width: 320, height: 200), showsOverlay: false)
+    }
+
+    @Test func notConfiguredShowsMessage() async {
+        let engine = makeEngine(configured: false)
+        let controller = makeController()
+        engine.attach(screen: ScreenID(raw: 1), controller: controller, isPreview: false)
+
+        #expect(engine.state == .notConfigured)
+        #expect(await eventually { controller.overlayModel.message == "Open Options to connect to your Immich server." })
+        #expect(controller.lastShownID == nil)
+
+        engine.detach(screen: ScreenID(raw: 1))
+        await engine.waitUntilStopped()
+        #expect(engine.state == .idle)
+    }
+
+    @Test func twoScreensShowDifferentPhotos() async {
+        serveLibrary()
+        let engine = makeEngine()
+        let left = makeController()
+        let right = makeController()
+        engine.attach(screen: ScreenID(raw: 1), controller: left, isPreview: false)
+        engine.attach(screen: ScreenID(raw: 2), controller: right, isPreview: false)
+
+        #expect(await eventually(timeout: .seconds(4)) { left.lastShownID != nil && right.lastShownID != nil })
+        #expect(left.lastShownID != right.lastShownID)
+        #expect(Set([left.lastShownID, right.lastShownID].compactMap { $0 }).isSubset(of: fixtureImageIDs))
+        #expect(engine.state == .running)
+        #expect(left.overlayModel.message == nil)
+
+        engine.detach(screen: ScreenID(raw: 1))
+        engine.detach(screen: ScreenID(raw: 2))
+        await engine.waitUntilStopped()
+    }
+
+    @Test func detachReleasesScreenAndStopsWhenLastDetaches() async throws {
+        serveLibrary()
+        let engine = makeEngine()
+        let left = makeController()
+        let right = makeController()
+        engine.attach(screen: ScreenID(raw: 1), controller: left, isPreview: false)
+        engine.attach(screen: ScreenID(raw: 2), controller: right, isPreview: false)
+        #expect(await eventually(timeout: .seconds(4)) { left.lastShownID != nil && right.lastShownID != nil })
+
+        let parts = try #require(await engine.parts(isPreview: false))
+        let prefetcher = try #require(parts.prefetcher)
+        #expect(await eventually { await prefetcher.isRunning })
+        #expect(engine.activeLoopCount == 2)
+
+        let leftID = try #require(left.lastShownID)
+        engine.detach(screen: ScreenID(raw: 1))
+        #expect(engine.activeLoopCount == 1)
+        #expect(await eventually { await !parts.queue.currentlyShown().contains(leftID) })
+        #expect(await prefetcher.isRunning)
+
+        engine.detach(screen: ScreenID(raw: 2))
+        await engine.waitUntilStopped()
+        #expect(engine.activeLoopCount == 0)
+        #expect(engine.state == .idle)
+        #expect(await engine.parts(isPreview: false) == nil)
+        #expect(await !prefetcher.isRunning)
+        #expect(await parts.queue.currentlyShown().isEmpty)
+
+        let history = try JSONSerialization.jsonObject(
+            with: Data(contentsOf: supportDirectory.appending(path: "history.json"))) as? [String: Any]
+        let ids = try #require(history?["ids"] as? [String])
+        #expect(Set(ids).isSuperset(of: [leftID, try #require(right.lastShownID)]))
+        #expect(FileManager.default.fileExists(atPath: cacheDirectory.appending(path: "main/index.json").path))
+    }
+
+    @Test func previewDoesNotPrefetch() async throws {
+        serveLibrary()
+        let engine = makeEngine()
+        let controller = makeController()
+        engine.attach(screen: ScreenID(raw: -1), controller: controller, isPreview: true)
+        #expect(await eventually(timeout: .seconds(4)) { controller.lastShownID != nil })
+
+        let parts = try #require(await engine.parts(isPreview: true))
+        #expect(parts.prefetcher == nil)
+        #expect(await engine.parts(isPreview: false) == nil)
+        #expect(await parts.cache.limitBytes == 200_000_000)
+        // The preview keeps its own cache, so it never writes the main saver's directory.
+        #expect(FileManager.default.fileExists(atPath: cacheDirectory.appending(path: "preview/photos").path))
+        #expect(!FileManager.default.fileExists(atPath: cacheDirectory.appending(path: "main").path))
+
+        engine.detach(screen: ScreenID(raw: -1))
+        await engine.waitUntilStopped()
+        #expect(FileManager.default.fileExists(atPath: supportDirectory.appending(path: "history-preview.json").path))
+        #expect(!FileManager.default.fileExists(atPath: supportDirectory.appending(path: "history.json").path))
+    }
+
+    @Test func serverTooOldShowsMessage() async {
+        serveLibrary()
+        server.respond("/api/server/version", json: #"{"major":2,"minor":9,"patch":1}"#)
+        let engine = makeEngine()
+        let controller = makeController()
+        engine.attach(screen: ScreenID(raw: 1), controller: controller, isPreview: false)
+
+        #expect(await eventually {
+            controller.overlayModel.message == "Immich 2.9.1 is too old. This screen saver needs Immich 3.0 or later."
+        })
+        #expect(engine.state == .failed(.serverTooOld(ServerVersion(major: 2, minor: 9, patch: 1))))
+        #expect(controller.lastShownID == nil)
+
+        engine.detach(screen: ScreenID(raw: 1))
+        await engine.waitUntilStopped()
+    }
+
+    @Test func unreachableWithEmptyCacheShowsRetryMessage() async {
+        server.fail("/api/server/version", code: .cannotConnectToHost)
+        let engine = makeEngine()
+        let controller = makeController()
+        engine.attach(screen: ScreenID(raw: 1), controller: controller, isPreview: false)
+
+        #expect(await eventually { controller.overlayModel.message == "Can't reach your Immich server. Retrying…" })
+        #expect(engine.state == .offline)
+
+        engine.detach(screen: ScreenID(raw: 1))
+        await engine.waitUntilStopped()
+    }
+
+    @Test func reloadSettingsRebuildsThePipeline() async throws {
+        serveLibrary()
+        let engine = makeEngine()
+        let controller = makeController()
+        engine.attach(screen: ScreenID(raw: 1), controller: controller, isPreview: false)
+        #expect(await eventually(timeout: .seconds(4)) { controller.lastShownID != nil })
+        let before = try #require(await engine.parts(isPreview: false))
+
+        engine.reloadSettings()
+        #expect(engine.activeLoopCount == 1)
+        let after = try #require(await engine.parts(isPreview: false))
+        #expect(after.queue !== before.queue)
+        await engine.waitUntilStopped()
+        // The old queue is shut down; the screen keeps going on the new one.
+        #expect(await before.queue.next(for: ScreenID(raw: 9), maxPixelSize: 100, wantFaces: false) == nil)
+
+        engine.detach(screen: ScreenID(raw: 1))
+        await engine.waitUntilStopped()
+    }
+
+    @Test func localMapComesFromTheCacheWhenAttached() async throws {
+        let cache = ImageCache(directory: directory.appending(path: "maps"), limitBytes: 10_000_000)
+        let metadata = PhotoMetadata(
+            id: "p1", sourceKey: "k", takenLocal: nil, city: nil, state: nil, country: nil,
+            latitude: 52.5, longitude: 13.4, pixelWidth: 10, pixelHeight: 10, faces: [])
+        _ = try await cache.store(Data(repeating: 1, count: 10), metadata: metadata)
+        _ = try await cache.attach(
+            assetID: "p1", file: SaverEngine.localMapFile, data: encodedImage(width: 7, height: 5, type: .png))
+
+        let image = try #require(await SaverEngine.mapImage(for: metadata, level: .local, scale: 2, cache: cache))
+        #expect(image.width == 7 && image.height == 5)
+    }
+}

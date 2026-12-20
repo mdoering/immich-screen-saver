@@ -144,6 +144,13 @@ public actor ImageCache {
         return url
     }
 
+    /// The file stored with `attach(assetID:file:data:)`, or nil when there is none (or it vanished).
+    public func attachmentURL(assetID: String, file name: String) -> URL? {
+        guard let entry = entries[assetID], entry.attachments.contains(name) else { return nil }
+        let url = photosDirectory.appending(path: "\(assetID).\(name)")
+        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    }
+
     /// Writes the index now, whatever the throttle says.
     public func persist() throws {
         try writeIndex()

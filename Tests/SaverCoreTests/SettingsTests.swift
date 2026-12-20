@@ -46,6 +46,15 @@ private func freshDefaults() -> UserDefaults {
         #expect(DefaultsSettingsStore(defaults: defaults).load() == SaverSettings())
     }
 
+    @Test func loadsJSONStoredAsString() {
+        // `defaults write <domain> settings.v1 '<json>'` stores a string, not data.
+        let defaults = freshDefaults()
+        defaults.set(#"{"serverURL":"https://immich.example.test","secondsPerPhoto":20}"#, forKey: "settings.v1")
+        let loaded = DefaultsSettingsStore(defaults: defaults).load()
+        #expect(loaded.serverURL == URL(string: "https://immich.example.test"))
+        #expect(loaded.secondsPerPhoto == 20)
+    }
+
     @Test func sourceKeyIgnoresAlbumOrderButNotContent() {
         var a = SaverSettings(); a.albumIDs = ["b", "a"]
         var b = SaverSettings(); b.albumIDs = ["a", "b"]

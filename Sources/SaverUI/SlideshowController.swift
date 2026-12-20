@@ -19,7 +19,9 @@ public final class SlideshowController {
     static let mapGrace: Duration = .milliseconds(300)
 
     private let hostLayer: CALayer
-    private let screenPixelSize: CGSize
+    /// The screen's size in pixels: the fallback for the Ken Burns plan, and what photos are downscaled to.
+    /// The view updates it once it knows its screen.
+    public var screenPixelSize: CGSize
     private let showsOverlay: Bool
     private let mapProvider: MapProvider?
     private let formatter = InfoLineFormatter()

@@ -33,17 +33,25 @@ public struct MiniMapRenderer: Sendable {
     ) async -> CGImage? {
         switch level {
         case .local:
-            if let snapshot = await localSnapshot(latitude: latitude, longitude: longitude, pointSize: pointSize) {
-                return render(pointSize: pointSize, scale: scale) { ctx in
-                    ctx.draw(snapshot, in: CGRect(origin: .zero, size: pointSize))
-                    drawDot(in: ctx, at: CGPoint(x: pointSize.width / 2, y: pointSize.height / 2))
-                }
+            if let local = await localImage(latitude: latitude, longitude: longitude, pointSize: pointSize, scale: scale) {
+                return local
             }
             return countryImage(latitude: latitude, longitude: longitude, pointSize: pointSize, scale: scale)
         case .country:
             return countryImage(latitude: latitude, longitude: longitude, pointSize: pointSize, scale: scale)
         case .world:
             return worldImage(latitude: latitude, longitude: longitude, pointSize: pointSize, scale: scale)
+        }
+    }
+
+    /// The MapKit snapshot with the dot, or nil when there is none (offline, say), so callers can tell a real
+    /// local map from the country fallback.
+    func localImage(latitude: Double, longitude: Double, pointSize: CGSize, scale: CGFloat) async -> CGImage? {
+        guard let snapshot = await localSnapshot(latitude: latitude, longitude: longitude, pointSize: pointSize)
+        else { return nil }
+        return render(pointSize: pointSize, scale: scale) { ctx in
+            ctx.draw(snapshot, in: CGRect(origin: .zero, size: pointSize))
+            drawDot(in: ctx, at: CGPoint(x: pointSize.width / 2, y: pointSize.height / 2))
         }
     }
 

@@ -251,6 +251,23 @@ private func blob(_ size: Int) -> Data { Data(repeating: 7, count: size) }
         #expect(await cache.usageBytes == 0)
     }
 
+    @Test func attachmentURLFindsOnlyStoredAttachments() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = ImageCache(directory: dir, limitBytes: 1_000_000)
+        _ = try await cache.store(blob(100), metadata: metadata("a"))
+        #expect(await cache.attachmentURL(assetID: "a", file: "map-local.png") == nil)
+        #expect(await cache.attachmentURL(assetID: "missing", file: "map-local.png") == nil)
+
+        let stored = try await cache.attach(assetID: "a", file: "map-local.png", data: blob(50))
+        #expect(await cache.attachmentURL(assetID: "a", file: "map-local.png") == stored)
+        #expect(await cache.attachmentURL(assetID: "a", file: "map-world.png") == nil)
+
+        // A file deleted behind the cache's back is not reported.
+        try FileManager.default.removeItem(at: stored)
+        #expect(await cache.attachmentURL(assetID: "a", file: "map-local.png") == nil)
+    }
+
     @Test func attachToUnknownAssetThrows() async throws {
         let dir = makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
