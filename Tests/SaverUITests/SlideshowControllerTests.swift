@@ -35,8 +35,18 @@ private final class MapCalls: @unchecked Sendable {
     var all: [MapLevel] { lock.withLock { levels } }
 }
 
+/// A small solid image for map providers to return.
+private func solidImage(width: Int = 4, height: Int = 4) -> CGImage? {
+    let ctx = CGContext(
+        data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+        space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
+    ctx?.setFillColor(CGColor(red: 0, green: 1, blue: 0, alpha: 1))
+    ctx?.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    return ctx?.makeImage()
+}
+
 @MainActor
-struct SlideshowControllerTests {
+final class SlideshowControllerTests {
     private let directory: URL
 
     init() throws {
@@ -45,24 +55,38 @@ struct SlideshowControllerTests {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
 
+    deinit {
+        try? FileManager.default.removeItem(at: directory)
+    }
+
     private func makeHost() -> CALayer {
         let layer = CALayer()
         layer.frame = CGRect(x: 0, y: 0, width: 160, height: 90)
         return layer
     }
 
-    /// Writes a tiny solid JPEG and returns a photo item for it.
+    /// Writes a tiny JPEG and returns a photo item for it. `twoTone` paints the top half (in image space) red
+    /// and the bottom half blue; `bare` leaves out date and place, so there is no info line text.
     private func makeItem(
-        id: String, latitude: Double? = nil, longitude: Double? = nil, city: String? = "Lisbon"
+        id: String, latitude: Double? = nil, longitude: Double? = nil, city: String? = "Lisbon",
+        twoTone: Bool = false, bare: Bool = false
     ) throws -> PhotoItem {
-        let width = 8
-        let height = 6
+        let width = twoTone ? 32 : 8
+        let height = twoTone ? 32 : 6
         let ctx = try #require(
             CGContext(
                 data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
                 space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
-        ctx.setFillColor(CGColor(red: 0.2, green: 0.5, blue: 0.8, alpha: 1))
-        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        if twoTone {
+            // CGContext's origin is bottom-left, so the upper rect is the top of the image.
+            ctx.setFillColor(CGColor(red: 1, green: 0, blue: 0, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: height / 2, width: width, height: height / 2))
+            ctx.setFillColor(CGColor(red: 0, green: 0, blue: 1, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height / 2))
+        } else {
+            ctx.setFillColor(CGColor(red: 0.2, green: 0.5, blue: 0.8, alpha: 1))
+            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        }
         let image = try #require(ctx.makeImage())
         let url = directory.appendingPathComponent("\(id).jpg")
         let destination = try #require(
@@ -70,8 +94,8 @@ struct SlideshowControllerTests {
         CGImageDestinationAddImage(destination, image, nil)
         #expect(CGImageDestinationFinalize(destination))
         let metadata = PhotoMetadata(
-            id: id, sourceKey: "test", takenLocal: Date(timeIntervalSince1970: 1_700_000_000), city: city,
-            state: nil, country: "Portugal", latitude: latitude, longitude: longitude, pixelWidth: width,
+            id: id, sourceKey: "test", takenLocal: bare ? nil : Date(timeIntervalSince1970: 1_700_000_000),
+            city: bare ? nil : city, state: nil, country: bare ? nil : "Portugal", latitude: latitude, longitude: longitude, pixelWidth: width,
             pixelHeight: height, faces: [])
         return PhotoItem(metadata: metadata, fileURL: url)
     }
@@ -117,10 +141,16 @@ struct SlideshowControllerTests {
         let to = try #require((animation.toValue as? NSValue)?.rectValue)
         #expect(from != to)
         #expect(layer.contentsRect == to)
-        let fade = try #require(
-            layer.animation(forKey: SlideshowController.fadeKey) as? CABasicAnimation)
+    }
+
+    /// The fade is checked on its factory: on a layer outside any render tree (as in tests) Core Animation may
+    /// finish and remove it at once, so its presence on the layer is not deterministic.
+    @Test func fadeInRunsFromTransparentToOpaque() {
+        let fade = SlideshowController.fadeInAnimation(duration: SaverSettings.crossfadeSeconds)
         #expect(fade.keyPath == "opacity")
-        #expect(fade.duration == SaverSettings.crossfadeSeconds)
+        #expect(fade.fromValue as? Int == 0)
+        #expect(fade.toValue as? Int == 1)
+        #expect(fade.duration == 1.5)
     }
 
     @Test func missingFileIsSkipped() async throws {
@@ -213,6 +243,122 @@ struct SlideshowControllerTests {
 
         await controller.show(try makeItem(id: "b"), settings: SaverSettings(home: lisbon))
         #expect(calls.all == [.local, .country])
+    }
+
+    @Test func mapIsShownWithTheLineAndClearedWithoutIt() async throws {
+        let map = try #require(solidImage())
+        let controller = SlideshowController(
+            hostLayer: makeHost(), screenPixelSize: CGSize(width: 1920, height: 1080), showsOverlay: true,
+            mapProvider: { _, _ in map })
+        let item = try makeItem(id: "a", latitude: 38.73, longitude: -9.14)
+
+        await controller.show(item, settings: SaverSettings())
+        #expect(controller.overlayModel.map === map)
+
+        await controller.show(item, settings: SaverSettings(showInfoLine: false))
+        #expect(controller.overlayModel.infoText == nil)
+        #expect(controller.overlayModel.map == nil)
+
+        await controller.show(item, settings: SaverSettings())
+        #expect(controller.overlayModel.map === map)
+        await controller.show(try makeItem(id: "bare", latitude: 38.73, longitude: -9.14, bare: true),
+            settings: SaverSettings())
+        #expect(controller.overlayModel.infoText == nil)
+        #expect(controller.overlayModel.map == nil)
+    }
+
+    @Test func slowMapDoesNotHoldThePhoto() async throws {
+        let map = try #require(solidImage())
+        let (release, releaseContinuation) = AsyncStream<Void>.makeStream()
+        let controller = SlideshowController(
+            hostLayer: makeHost(), screenPixelSize: CGSize(width: 1920, height: 1080), showsOverlay: true,
+            mapProvider: { _, _ in
+                for await _ in release { break }
+                return map
+            })
+
+        let started = ContinuousClock.now
+        await controller.show(try makeItem(id: "a", latitude: 38.73, longitude: -9.14), settings: SaverSettings())
+        #expect(ContinuousClock.now - started < .seconds(2))
+        #expect(controller.lastShownID == "a")
+        #expect(controller.overlayModel.infoText != nil)
+        #expect(controller.overlayModel.map == nil)
+
+        releaseContinuation.yield()
+        let late = try #require(controller.lateMapTask)
+        await late.value
+        #expect(controller.overlayModel.map === map)
+    }
+
+    @Test func lateMapIsDroppedAfterStop() async throws {
+        let map = try #require(solidImage())
+        let (release, releaseContinuation) = AsyncStream<Void>.makeStream()
+        let controller = SlideshowController(
+            hostLayer: makeHost(), screenPixelSize: CGSize(width: 1920, height: 1080), showsOverlay: true,
+            mapProvider: { _, _ in
+                for await _ in release { break }
+                return map
+            })
+        await controller.show(try makeItem(id: "a", latitude: 38.73, longitude: -9.14), settings: SaverSettings())
+        let late = try #require(controller.lateMapTask)
+
+        controller.stop()
+        releaseContinuation.yield()
+        await late.value
+        #expect(controller.overlayModel.map == nil)
+        #expect(controller.lateMapTask == nil)
+    }
+
+    /// Renders the layer tree from model values (the model `contentsRect` is the plan's end crop).
+    private func centreColumn(of layer: CALayer) throws -> [(red: UInt8, blue: UInt8)] {
+        let width = Int(layer.bounds.width)
+        let height = Int(layer.bounds.height)
+        var data = [UInt8](repeating: 0, count: width * height * 4)
+        try data.withUnsafeMutableBytes { buffer in
+            let ctx = try #require(
+                CGContext(
+                    data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8,
+                    bytesPerRow: width * 4, space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            layer.render(in: ctx)
+        }
+        let x = width / 2
+        return [height / 8, height / 2, height * 7 / 8].map { y in
+            let offset = (y * width + x) * 4
+            return (data[offset], data[offset + 2])
+        }
+    }
+
+    @Test func topHalfPlanShowsTheTopOfTheImage() async throws {
+        let host = makeHost()
+        let controller = SlideshowController(
+            hostLayer: host, screenPixelSize: CGSize(width: 1920, height: 1080), showsOverlay: false)
+        let topHalf = CGRect(x: 0, y: 0, width: 1, height: 0.5)
+        controller.planner = { _, _, _ in KenBurnsPlan(start: topHalf, end: topHalf) }
+
+        await controller.show(try makeItem(id: "tone", twoTone: true), settings: SaverSettings())
+        let layer = try #require(host.sublayers?.last)
+        #expect(layer.contentsRect == CGRect(x: 0, y: 0.5, width: 1, height: 0.5))
+
+        for pixel in try centreColumn(of: host) {
+            #expect(pixel.red > 200 && pixel.blue < 60, "expected red, got \(pixel)")
+        }
+    }
+
+    @Test func plansForTheHostLayerShapeWhenItHasOne() async throws {
+        let host = makeHost()
+        var screens: [CGSize] = []
+        let controller = SlideshowController(
+            hostLayer: host, screenPixelSize: CGSize(width: 1920, height: 1200), showsOverlay: false)
+        controller.planner = { image, screen, _ in
+            screens.append(screen)
+            let unit = CGRect(x: 0, y: 0, width: 1, height: 1)
+            return KenBurnsPlan(start: unit, end: unit)
+        }
+        await controller.show(try makeItem(id: "a"), settings: SaverSettings())
+        host.bounds = .zero
+        await controller.show(try makeItem(id: "b"), settings: SaverSettings())
+        #expect(screens == [CGSize(width: 160, height: 90), CGSize(width: 1920, height: 1200)])
     }
 
     @Test func previewModeShowsNoInfoLineAndAsksForNoMap() async throws {
