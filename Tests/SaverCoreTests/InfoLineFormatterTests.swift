@@ -28,6 +28,14 @@ private func metadata(
         #expect(parts?[2] == "1,437 mi")
     }
 
+    /// The date follows the formatter's locale, calendar included, not the machine's calendar.
+    @Test func dateUsesTheLocalesCalendar() {
+        let buddhist = InfoLineFormatter(locale: Locale(identifier: "th_TH"))
+        #expect(buddhist.text(for: metadata(), home: nil)?.contains("2562") == true, "2019 is 2562 BE")
+        let gregorian = InfoLineFormatter(locale: Locale(identifier: "en_US@calendar=gregorian"))
+        #expect(gregorian.text(for: metadata(), home: nil)?.hasPrefix("August 14, 2019") == true)
+    }
+
     @Test func infoLineGermanUsesKilometres() {
         let formatter = InfoLineFormatter(locale: Locale(identifier: "de_DE"))
         let text = formatter.text(for: metadata(), home: berlin) ?? ""

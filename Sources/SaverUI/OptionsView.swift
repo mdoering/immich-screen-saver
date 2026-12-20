@@ -12,6 +12,9 @@ public struct OptionsView: View {
     @State private var homeResults: [HomeLocation] = []
     @State private var homeSearched = false
     @State private var isSearchingHome = false
+    @State private var homeLatitude = ""
+    @State private var homeLongitude = ""
+    @State private var coordinateError: String?
 
     public init(model: OptionsModel, onClose: @escaping @MainActor () -> Void) {
         self.model = model
@@ -171,6 +174,27 @@ public struct OptionsView: View {
             }
             if homeSearched, homeResults.isEmpty, !isSearchingHome {
                 Text("No places found.").foregroundStyle(.secondary)
+            }
+            LabeledContent("Or enter coordinates") {
+                HStack {
+                    TextField("Latitude", text: $homeLatitude, prompt: Text("Latitude"))
+                        .labelsHidden()
+                    TextField("Longitude", text: $homeLongitude, prompt: Text("Longitude"))
+                        .labelsHidden()
+                    Button("Set") {
+                        coordinateError = model.setHomeCoordinates(latitude: homeLatitude, longitude: homeLongitude)
+                        if coordinateError == nil {
+                            homeLatitude = ""
+                            homeLongitude = ""
+                        }
+                    }
+                    .disabled(homeLatitude.isEmpty || homeLongitude.isEmpty)
+                }
+            }
+            if let coordinateError {
+                Text(coordinateError)
+                    .font(.caption)
+                    .foregroundStyle(.red)
             }
         }
     }

@@ -34,15 +34,13 @@ public final class SaverEngine {
     nonisolated static let localMapFile = "map-local.png"
     nonisolated static let mapPointSize = MiniMapRenderer.defaultSize
     static let previewCacheLimit: Int64 = 200_000_000
-    /// The Ken Burns move zooms in up to this factor, so photos are fetched this much larger than the screen.
+    /// The Ken Burns move zooms in up to this factor, so photos are fetched large enough to cover the screen
+    /// at this zoom.
     static let kenBurnsMaxZoom = 1.15
 
-    static let notConfiguredMessage = "Open Options to connect to your Immich server."
-    /// Shown by the engine on screen and by the Options sheet next to the address field.
-    static let insecureTransportMessage =
-        "This Mac's screen saver can't reach this server address. Use an HTTPS address for your Immich server."
-    static let offlineMessage = "Can't reach your Immich server. Retrying…"
-    static let noPhotosMessage = "No photos to show. Check the albums and favorites filter in Options."
+    static let notConfiguredMessage = ErrorMessages.notConfiguredOnScreen
+    static let offlineMessage = ErrorMessages.offline
+    static let noPhotosMessage = ErrorMessages.noPhotos
 
     // MARK: Shared instance
 
@@ -90,7 +88,7 @@ public final class SaverEngine {
     private let supportDirectory: URL
     private let clientFactory: @Sendable (ServerEndpoint, String) -> ImmichClient
 
-    /// Random start delay of each screen. Narrowed by tests.
+    /// The random extra time each screen's first photo stays. Narrowed by tests.
     var initialOffsetRange: ClosedRange<Double> = 0...3
     /// Wait before asking the queue again after it had nothing.
     var retryDelay: Duration = .seconds(5)
@@ -218,11 +216,12 @@ public final class SaverEngine {
         cacheDirectory.appending(path: "main", directoryHint: .isDirectory)
     }
 
-    /// Bytes in the main saver's photo cache: the running pipeline's cache, or the one on disk.
+    /// Bytes in the main saver's photo cache: the running pipeline's cache, or what is on disk. The disk is only
+    /// read: opening the cache would sweep it, and the saver may be running in another process.
     public func usageBytes() async -> Int64 {
         if let parts = pipelines[false]?.parts { return await parts.value.cache.usageBytes }
-        return await ImageCache(directory: mainCacheDirectory, limitBytes: settingsStore.load().cacheLimitBytes)
-            .usageBytes
+        let directory = mainCacheDirectory
+        return await Task.detached(priority: .userInitiated) { ImageCache.diskUsage(directory: directory) }.value
     }
 
     /// Deletes every cached photo of the main saver. Running screens are detached first, so nothing writes
@@ -275,7 +274,7 @@ public final class SaverEngine {
             cacheLimit: isPreview ? Self.previewCacheLimit : settings.cacheLimitBytes,
             historyURL: supportDirectory.appending(path: isPreview ? "history-preview.json" : "history.json"),
             sourceKey: settings.sourceKey(apiKey: apiKey),
-            prefetchPixelSize: isPreview ? nil : prefetchPixelSize(for: controller))
+            prefetchSizing: isPreview ? nil : prefetchSizing(for: controller))
         let previous = stopping[isPreview]
         let parts = Task {
             await previous?.value
@@ -324,15 +323,14 @@ public final class SaverEngine {
         }
     }
 
-    /// The largest screen's long edge in pixels, zoomed: what the prefetcher downscales to.
-    private func prefetchPixelSize(for controller: SlideshowController) -> Int {
-        let screens = NSScreen.screens.map { max($0.frame.width, $0.frame.height) * $0.backingScaleFactor }
-        let own = max(controller.screenPixelSize.width, controller.screenPixelSize.height)
-        return Self.zoomedPixelSize(longEdge: max(own, screens.max() ?? 0))
-    }
-
-    static func zoomedPixelSize(longEdge: CGFloat) -> Int {
-        max(1, Int((longEdge * kenBurnsMaxZoom).rounded(.up)))
+    /// Sizes for the largest screen, in pixels: what the prefetcher downscales to, so a prefetched photo is
+    /// sharp on any screen.
+    private func prefetchSizing(for controller: SlideshowController) -> PhotoSizing {
+        let screens = NSScreen.screens.map {
+            CGSize(width: $0.frame.width * $0.backingScaleFactor, height: $0.frame.height * $0.backingScaleFactor)
+        }
+        let largest = (screens + [controller.screenPixelSize]).max { max($0.width, $0.height) < max($1.width, $1.height) }
+        return .cover(screen: largest ?? controller.screenPixelSize, zoom: Self.kenBurnsMaxZoom)
     }
 
     /// Parses the country outlines in the background, so the first mini map does not stall.
@@ -355,8 +353,8 @@ public final class SaverEngine {
         let history = ShownHistory(fileURL: config.historyURL)
         let loader = ImageLoader(fetcher: client, cache: cache)
         let queue = PhotoQueue(source: source, history: history, cache: cache, loader: loader, sourceKey: config.sourceKey)
-        let prefetcher = config.prefetchPixelSize.map {
-            CachePrefetcher(source: source, loader: loader, cache: cache, sourceKey: config.sourceKey, maxPixelSize: $0)
+        let prefetcher = config.prefetchSizing.map {
+            CachePrefetcher(source: source, loader: loader, cache: cache, sourceKey: config.sourceKey, sizing: $0)
         }
         return PipelineParts(cache: cache, history: history, queue: queue, prefetcher: prefetcher)
     }
@@ -419,8 +417,8 @@ public final class SaverEngine {
             crossfade: SaverSettings.crossfadeSeconds, initialOffsetRange: initialOffsetRange)
         let parts = await partsTask.value
         let queue = parts.queue
-        let maxPixelSize = Self.zoomedPixelSize(
-            longEdge: max(controller.screenPixelSize.width, controller.screenPixelSize.height))
+        // Per photo: a portrait photo on a landscape screen is fetched tall enough to cover the screen.
+        let sizing = PhotoSizing.cover(screen: controller.screenPixelSize, zoom: Self.kenBurnsMaxZoom)
         /// When the photo on screen may give way to the next; nil until the first photo is up.
         var due: ContinuousClock.Instant?
 
@@ -430,7 +428,7 @@ public final class SaverEngine {
                 return
             }
             let request =
-                pending ?? Task { await queue.reserveNextPhoto(for: screen, maxPixelSize: maxPixelSize, wantFaces: true) }
+                pending ?? Task { await queue.reserveNextPhoto(for: screen, sizing: sizing, wantFaces: true) }
             pending = request
             var bridging: PhotoQueue.Outcome?
             if due == nil, await Self.outcome(of: request, within: startupCacheGrace) == nil {
@@ -476,19 +474,21 @@ public final class SaverEngine {
                 continue
             }
 
+            // The first photo goes up as soon as it is ready and stays a random extra while, so screens that
+            // start together still change at different moments.
+            var timing = scheduler
             if let due {
                 guard await Self.sleep(until: due) else { return }
             } else {
-                // The random offset starts once a photo is ready, so screens stay out of step after a slow start.
                 var rng = SystemRandomNumberGenerator()
-                guard await Self.sleep(for: .seconds(scheduler.firstShowDelay(rng: &rng))) else { return }
+                timing = scheduler.extended(by: scheduler.firstPhotoExtraSeconds(rng: &rng))
             }
             guard !Task.isCancelled, pipeline.connectFailure == nil else { continue }
 
             controller.showMessage(nil)
-            if controller.show(prepared, timing: scheduler) == .shown {
+            if controller.show(prepared, timing: timing) == .shown {
                 await queue.markShown(item.metadata.id, on: screen)
-                due = .now + .seconds(scheduler.nextShowDelay())
+                due = .now + .seconds(timing.nextShowDelay())
             } else {
                 await queue.releaseUpcoming(item.metadata.id, on: screen)
             }
@@ -528,22 +528,9 @@ public final class SaverEngine {
         return !Task.isCancelled
     }
 
+    /// What the screen says about `error`.
     static func message(for error: ImmichError) -> String {
-        switch error {
-        case .insecureTransportBlocked:
-            insecureTransportMessage
-        case .serverTooOld(let version):
-            "Immich \(version) is too old. "
-                + "This screen saver needs Immich 3.0 or later."
-        case .unauthorized:
-            "Your Immich server rejected the API key. Open Options to enter a valid key."
-        case .forbidden(let permission):
-            "The API key is missing the \(permission ?? "required") permission. Open Options to use another key."
-        case .notConfigured:
-            notConfiguredMessage
-        case .unreachable, .http, .decoding:
-            "Can't connect to your Immich server. Open Options to check the server address."
-        }
+        ErrorMessages.text(for: error, on: .screen)
     }
 
     // MARK: Mini map
@@ -655,7 +642,7 @@ private struct PartsConfig: Sendable {
     let cacheLimit: Int64
     let historyURL: URL
     let sourceKey: String
-    let prefetchPixelSize: Int?
+    let prefetchSizing: PhotoSizing?
 }
 
 private enum ConnectOutcome: Sendable {

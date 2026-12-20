@@ -1,4 +1,5 @@
-/// Timing of one screen's slideshow. Displays start at a random offset so several screens do not change in step.
+/// Timing of one screen's slideshow. Each screen's first photo stays a random extra while, so several screens do
+/// not change in step.
 public struct SlideScheduler: Sendable {
     public let secondsPerPhoto: Double
     public let crossfade: Double
@@ -10,9 +11,15 @@ public struct SlideScheduler: Sendable {
         self.initialOffsetRange = initialOffsetRange
     }
 
-    /// Delay before the first photo: a random value in the offset range.
-    public func firstShowDelay(rng: inout some RandomNumberGenerator) -> Double {
+    /// How much longer than `secondsPerPhoto` the first photo stays: a random value in the offset range. The
+    /// first photo itself goes up as soon as it is ready.
+    public func firstPhotoExtraSeconds(rng: inout some RandomNumberGenerator) -> Double {
         Double.random(in: initialOffsetRange, using: &rng)
+    }
+
+    /// The timing of a photo that stays `extra` seconds longer than usual.
+    public func extended(by extra: Double) -> SlideScheduler {
+        SlideScheduler(secondsPerPhoto: secondsPerPhoto + extra, crossfade: crossfade, initialOffsetRange: initialOffsetRange)
     }
 
     /// Delay between two photos.

@@ -16,7 +16,7 @@ public actor CachePrefetcher {
     private let loader: ImageLoader
     private let cache: ImageCache
     private let sourceKey: String
-    private let maxPixelSize: Int
+    private let sizing: PhotoSizing
     private let maxConcurrent: Int
     private let pause: Duration
     private let errorBackoff: Duration
@@ -33,11 +33,23 @@ public actor CachePrefetcher {
         maxPixelSize: Int, maxConcurrent: Int = 2, pause: Duration = .seconds(2),
         errorBackoff: Duration = .seconds(60)
     ) {
+        self.init(
+            source: source, loader: loader, cache: cache, sourceKey: sourceKey, sizing: .fixed(maxPixelSize),
+            maxConcurrent: maxConcurrent, pause: pause, errorBackoff: errorBackoff)
+    }
+
+    /// - Parameters:
+    ///   - sizing: how large each photo is fetched, worked out per photo.
+    public init(
+        source: any PhotoSource, loader: ImageLoader, cache: ImageCache, sourceKey: String,
+        sizing: PhotoSizing, maxConcurrent: Int = 2, pause: Duration = .seconds(2),
+        errorBackoff: Duration = .seconds(60)
+    ) {
         self.source = source
         self.loader = loader
         self.cache = cache
         self.sourceKey = sourceKey
-        self.maxPixelSize = maxPixelSize
+        self.sizing = sizing
         self.maxConcurrent = max(1, maxConcurrent)
         self.pause = pause
         self.errorBackoff = errorBackoff
@@ -97,7 +109,7 @@ public actor CachePrefetcher {
     private func load(_ assets: [Asset]) async -> Int {
         let loader = loader
         let sourceKey = sourceKey
-        let maxPixelSize = maxPixelSize
+        let sizing = sizing
         return await withTaskGroup(of: Bool.self) { group in
             var running = 0
             var loaded = 0
@@ -111,7 +123,7 @@ public actor CachePrefetcher {
                 group.addTask {
                     do {
                         _ = try await loader.load(
-                            asset, sourceKey: sourceKey, maxPixelSize: maxPixelSize, wantFaces: true)
+                            asset, sourceKey: sourceKey, maxPixelSize: sizing.maxPixelSize(for: asset), wantFaces: true)
                         return true
                     } catch {
                         return false

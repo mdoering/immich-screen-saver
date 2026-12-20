@@ -140,7 +140,7 @@ private struct Rig {
                 .insecureTransportBlocked,
                 "This Mac's screen saver can't reach this server address. Use an HTTPS address for your Immich server."
             ),
-            (.unauthorized, "The API key was rejected."),
+            (.unauthorized, "Your Immich server rejected the API key."),
             (.forbidden(permission: "asset.view"), "The API key is missing the \"asset.view\" permission."),
             (.forbidden(permission: nil), "The API key is missing the \"required\" permission."),
             (
@@ -153,6 +153,35 @@ private struct Rig {
         ]
         for (error, message) in cases {
             #expect(OptionsModel.message(for: error) == message)
+            #expect(ErrorMessages.text(for: error, on: .options) == message)
+        }
+    }
+
+    /// The screen uses the same table, with a pointer to Options where the user has to act, and the offline
+    /// copy for errors that only mean the server is out of reach.
+    @Test func screenMessagesComeFromTheSameTable() {
+        let cases: [(ImmichError, String)] = [
+            (.unreachable(underlying: "x"), "Can't reach your Immich server. Retrying…"),
+            (.http(status: 502), "Can't reach your Immich server. Retrying…"),
+            (.decoding("x"), "Can't reach your Immich server. Retrying…"),
+            (
+                .insecureTransportBlocked,
+                "This Mac's screen saver can't reach this server address. Use an HTTPS address for your Immich server."
+            ),
+            (.unauthorized, "Your Immich server rejected the API key. Open Options to enter a valid key."),
+            (
+                .forbidden(permission: "asset.view"),
+                "The API key is missing the \"asset.view\" permission. Open Options to use another key."
+            ),
+            (
+                .serverTooOld(ServerVersion(major: 2, minor: 5, patch: 0)),
+                "Immich 2.5.0 is too old. This screen saver needs Immich 3.0 or later."
+            ),
+            (.notConfigured, "Open Options to connect to your Immich server."),
+        ]
+        for (error, message) in cases {
+            #expect(ErrorMessages.text(for: error, on: .screen) == message)
+            #expect(SaverEngine.message(for: error) == message)
         }
     }
 
@@ -288,7 +317,7 @@ private struct Rig {
 
         let result = await rig.model.testConnection()
 
-        #expect(result == .failed(message: "The API key was rejected."))
+        #expect(result == .failed(message: "Your Immich server rejected the API key."))
         #expect(rig.model.albums.isEmpty)
     }
 
@@ -342,7 +371,8 @@ private struct Rig {
         #expect(rig.store.load().fallbackURL == nil)
     }
 
-    @Test func miniMapIsForcedOffWhenInfoLineOff() {
+    /// Turning the info line off does not lose the mini map choice: the engine ignores the map without the line.
+    @Test func miniMapSettingIsKeptWhenInfoLineOff() {
         let rig = Rig()
         rig.model.serverURLText = "https://immich.example.test"
         rig.model.apiKey = "key"
@@ -352,7 +382,7 @@ private struct Rig {
         #expect(rig.model.save())
 
         #expect(rig.store.load().showInfoLine == false)
-        #expect(rig.store.load().showMiniMap == false)
+        #expect(rig.store.load().showMiniMap == true)
     }
 
     @Test func modelStartsFromStoredValues() {
@@ -389,6 +419,27 @@ private struct Rig {
         let found = await model.searchHome("  Berlin ")
         #expect(found == [HomeLocation(latitude: 1, longitude: 2, label: "Berlin")])
         #expect(await model.searchHome("   ").isEmpty)
+    }
+
+    @Test func homeCanBeEnteredAsCoordinates() {
+        let rig = Rig()
+        #expect(rig.model.setHomeCoordinates(latitude: " 52.52 ", longitude: "13,405") == nil)
+        #expect(rig.model.settings.home == HomeLocation(latitude: 52.52, longitude: 13.405, label: "Custom location"))
+        #expect(rig.model.setHomeCoordinates(latitude: "-90", longitude: "180") == nil)
+        #expect(rig.model.settings.home?.latitude == -90)
+    }
+
+    @Test(arguments: [
+        ("91", "0"), ("-90.5", "0"), ("0", "180.1"), ("0", "-181"), ("north", "0"), ("", "13"), ("52", ""),
+        ("nan", "0"),
+    ])
+    func coordinatesOutOfRangeAreRejected(latitude: String, longitude: String) {
+        let rig = Rig()
+        rig.model.settings.home = HomeLocation(latitude: 1, longitude: 2, label: "Before")
+        #expect(
+            rig.model.setHomeCoordinates(latitude: latitude, longitude: longitude)
+                == "Enter a latitude from -90 to 90 and a longitude from -180 to 180.")
+        #expect(rig.model.settings.home?.label == "Before")
     }
 
     // MARK: Stale albums

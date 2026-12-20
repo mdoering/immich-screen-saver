@@ -169,25 +169,9 @@ public final class OptionsModel {
         albumsLoaded = false
     }
 
+    /// What the Options sheet says about `error`.
     public static func message(for error: ImmichError) -> String {
-        switch error {
-        case .unreachable:
-            "Can't reach the server. Check the address and that this Mac can reach it."
-        case .insecureTransportBlocked:
-            SaverEngine.insecureTransportMessage
-        case .unauthorized:
-            "The API key was rejected."
-        case .forbidden(let permission):
-            "The API key is missing the \"\(permission ?? "required")\" permission."
-        case .serverTooOld(let version):
-            "Immich \(version) is too old. This screen saver needs Immich 3.0 or later."
-        case .http(let status):
-            "The server answered with error \(status)."
-        case .decoding:
-            "The server's answer wasn't understood. Check the address."
-        case .notConfigured:
-            "Enter the server address and API key."
-        }
+        ErrorMessages.text(for: error, on: .options)
     }
 
     // MARK: Albums
@@ -215,6 +199,19 @@ public final class OptionsModel {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
         return await homeSearch(trimmed)
+    }
+
+    /// Sets the home location from typed coordinates (decimal degrees; a decimal comma works too). Returns why
+    /// they were not accepted, or nil once the home is set.
+    public func setHomeCoordinates(latitude: String, longitude: String) -> String? {
+        func degrees(_ text: String) -> Double? {
+            Double(text.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: ",", with: "."))
+        }
+        guard let lat = degrees(latitude), let lon = degrees(longitude), (-90...90).contains(lat),
+            (-180...180).contains(lon)
+        else { return "Enter a latitude from -90 to 90 and a longitude from -180 to 180." }
+        settings.home = HomeLocation(latitude: lat, longitude: lon, label: "Custom location")
+        return nil
     }
 
     /// Up to five places for a free-text query, labelled with the name and the town.
@@ -298,7 +295,6 @@ public final class OptionsModel {
         if !useAlbums { result.albumIDs = [] }
         let range = SaverSettings.secondsPerPhotoRange
         result.secondsPerPhoto = min(max(result.secondsPerPhoto, range.lowerBound), range.upperBound)
-        if !result.showInfoLine { result.showMiniMap = false }
 
         secrets.setAPIKey(trimmedKey)
         store.save(result)

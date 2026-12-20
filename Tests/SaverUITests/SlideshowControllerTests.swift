@@ -512,6 +512,20 @@ final class SlideshowControllerTests {
         #expect(overlayHost.subviews.count == 1)
     }
 
+    @Test func valueInTimeIsReturned() async {
+        let task = Task<Int, Never> { 42 }
+        #expect(await SlideshowController.value(of: task, within: .seconds(30)) == 42)
+    }
+
+    @Test func slowValueIsReportedAsTimeout() async {
+        let task = Task<Int, Never> {
+            try? await Task.sleep(for: .seconds(5))
+            return 42
+        }
+        #expect(await SlideshowController.value(of: task, within: .milliseconds(50)) == nil)
+        task.cancel()
+    }
+
     @Test func messageIsShownAndHidden() {
         let controller = SlideshowController(
             hostLayer: makeHost(), screenPixelSize: CGSize(width: 1920, height: 1080), showsOverlay: true)

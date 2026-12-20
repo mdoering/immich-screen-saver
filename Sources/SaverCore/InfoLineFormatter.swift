@@ -22,10 +22,12 @@ public struct InfoLineFormatter: Sendable {
         return parts.joined(separator: " · ")
     }
 
-    /// `takenLocal` is a wall-clock time encoded as UTC, so the style is pinned to UTC and never reads the machine zone.
+    /// `takenLocal` is a wall-clock time encoded as UTC, so the style is pinned to UTC and never reads the machine
+    /// zone. The calendar is the locale's, not the machine's.
     private func dateText(_ date: Date) -> String {
-        var style = Date.FormatStyle(date: .long, time: .omitted, locale: locale)
-        style.timeZone = TimeZone(secondsFromGMT: 0)!
+        let style = Date.FormatStyle(
+            date: .long, time: .omitted, locale: locale, calendar: locale.calendar,
+            timeZone: TimeZone(secondsFromGMT: 0)!)
         return date.formatted(style)
     }
 

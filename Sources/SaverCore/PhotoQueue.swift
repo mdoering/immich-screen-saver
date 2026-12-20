@@ -106,7 +106,12 @@ public actor PhotoQueue {
     /// server refuses the call for a reason only the user can fix, nothing is handed out (not even a cached
     /// photo) and nothing is recorded.
     public func nextPhoto(for screen: ScreenID, maxPixelSize: Int, wantFaces: Bool) async -> Outcome {
-        let outcome = await reserveNextPhoto(for: screen, maxPixelSize: maxPixelSize, wantFaces: wantFaces)
+        await nextPhoto(for: screen, sizing: .fixed(maxPixelSize), wantFaces: wantFaces)
+    }
+
+    /// `nextPhoto(for:maxPixelSize:wantFaces:)` with the size worked out per photo.
+    public func nextPhoto(for screen: ScreenID, sizing: PhotoSizing, wantFaces: Bool) async -> Outcome {
+        let outcome = await reserveNextPhoto(for: screen, sizing: sizing, wantFaces: wantFaces)
         if case .photo(let item, _) = outcome { await markShown(item.metadata.id, on: screen) }
         return outcome
     }
@@ -114,6 +119,11 @@ public actor PhotoQueue {
     /// Like `nextPhoto`, but the photo is only reserved for `screen` as upcoming: no other screen gets it, the
     /// screen's photo on screen stays where it is, and nothing is recorded until `markShown`.
     public func reserveNextPhoto(for screen: ScreenID, maxPixelSize: Int, wantFaces: Bool) async -> Outcome {
+        await reserveNextPhoto(for: screen, sizing: .fixed(maxPixelSize), wantFaces: wantFaces)
+    }
+
+    /// `reserveNextPhoto(for:maxPixelSize:wantFaces:)` with the size worked out per photo (`PhotoSizing`).
+    public func reserveNextPhoto(for screen: ScreenID, sizing: PhotoSizing, wantFaces: Bool) async -> Outcome {
         lastSourceError = nil
         guard !isShutDown else { return .nothing(offline: isOffline) }
         await adoption.value
@@ -135,7 +145,8 @@ public actor PhotoQueue {
                 case .asset(let asset):
                     do {
                         let item = try await loader.load(
-                            asset, sourceKey: sourceKey, maxPixelSize: maxPixelSize, wantFaces: wantFaces)
+                            asset, sourceKey: sourceKey, maxPixelSize: sizing.maxPixelSize(for: asset),
+                            wantFaces: wantFaces)
                         reserved.remove(asset.id)
                         return deliver(item, to: screen)
                     } catch {

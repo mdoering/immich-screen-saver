@@ -6,7 +6,7 @@ A native macOS screen saver that shows the photos of your self-hosted [Immich](h
 
 - Full-screen photos with a slow Ken Burns zoom and pan, crossfading from one photo to the next.
 - Every display runs on its own: two screens show different photos at different moments.
-- Random order that does not repeat. What has been shown is remembered between sessions, and two screens never show the same photo at the same time.
+- Random order that does not repeat. What has been shown is remembered between sessions, and each screen shows a different photo (unless your selection has fewer photos than screens).
 - Photos only. Videos, archived photos, Locked Folder photos and trashed photos are never shown.
 - Choose the whole library or selected albums, optionally favorites only.
 - Optional info line with the date, the place (as Immich reverse-geocoded it) and the distance from a home location you set, plus a small map. World and country maps are drawn offline from bundled data; only the close-up street map comes from Apple Maps.
@@ -52,7 +52,7 @@ The build is signed ad hoc, which is fine for a bundle you built on the Mac that
    - **Fallback address** (optional): tried when the first address cannot be reached, for example a different address when you are away from home.
    - **API key**: the key from above. Click **Test Connection**: it checks that the address answers and the server version, then, with the key, lists your albums (`album.read`), picks a random photo the way the saver does (`asset.read`) and loads its preview (`asset.view`). It names whatever fails. Without `album.read` it still says "Connected", with a note, as long as you show the whole library.
    - **Photos**: whole library or selected albums (loaded after a successful test), and favorites only.
-   - **Display**: seconds per photo (default 10), info line, mini map, a home location (search for a place) and the cache size (default 2 GB).
+   - **Display**: seconds per photo (default 10), info line, mini map, a home location (search for a place, or enter its latitude and longitude) and the cache size (default 2 GB).
 3. Click **Save**. The preview in System Settings starts showing photos.
 
 Until the address and the key are both set, the saver shows "Open Options to connect to your Immich server." instead of a black screen.
@@ -70,7 +70,7 @@ Until the address and the key are both set, the saver shows "Open Options to con
 
 - Photos are drawn at random from the whole library or the selected albums (weighted by album size), always as `IMAGE` assets in the timeline: no videos, archived, locked or trashed photos.
 - A photo is not repeated until a large part of the pool has been shown.
-- Each photo is downloaded at the sharpest size that makes sense for its screen (up to the Ken Burns zoom), downscaled locally and cached. The loader tries `fullsize`, then the original, then the preview. A default Immich server has no separate fullsize files and answers the `fullsize` request with a redirect (302) to the original; the saver follows it.
+- Each photo is downloaded at the sharpest size that makes sense for its screen (up to the Ken Burns zoom), downscaled locally and cached. The loader tries `fullsize`, then the original, then the preview. A default Immich server has no separate fullsize files and answers the `fullsize` request with a redirect (302) to the original; the saver follows it. Redirects are followed only within your server (same host and port, or from `http` to `https`), so the API key never goes to another host.
 - In the System Settings preview the saver shows photos with Ken Burns but no info line, and does not prefetch.
 
 ## Offline cache and history
@@ -78,11 +78,13 @@ Until the address and the key are both set, the saver shows "Open Options to con
 - Photos are cached on disk, up to the limit set in Options (500 MB to 10 GB, default 2 GB; least recently used go first).
 - While the saver runs and the server is reachable, it quietly downloads extra random photos (a few at a time) until the cache is full, so the offline pool fills over a few hours. Nothing runs while the saver is not running.
 - When the server cannot be reached, the saver plays from the cache and retries in the background. With an empty cache it shows "Can't reach your Immich server. Retrying..." until it connects.
+- When the server is slow to answer at start (an address that does not respond, say), a cached photo shows after about a second and a half, and the server's photos follow once it answers.
+- Only photos cached for the current server and API key are played; after switching either, older cached photos are left to make room as new ones arrive.
 - The Options sheet shows the current cache usage and has a **Clear Cache** button.
 
 ## Privacy
 
-The saver talks only to your Immich server (the addresses you configure) and to Apple Maps, which provides the close-up map snapshot next to the info line. The world and country maps are drawn on your Mac from bundled public-domain data. There is no analytics and no other network traffic. Turn off the mini map and no map request is made at all.
+The saver talks only to your Immich server (the addresses you configure) and to Apple Maps, which provides the close-up map snapshot next to the info line. The home location search in Options also asks Apple Maps; entering coordinates instead sends nothing. The world and country maps are drawn on your Mac from bundled public-domain data. There is no analytics and no other network traffic. Turn off the mini map and no map request is made at all.
 
 The API key is kept in the Keychain when the screen saver host allows it, otherwise in the saver's preferences. It is sent only to your server, in the `x-api-key` header, and is never logged.
 

@@ -356,8 +356,9 @@ public final class SlideshowController {
             }
             Task {
                 let value = await task.value
-                timer.cancel()
+                // Hand the value over first: once cancelled, the timer races to report a timeout.
                 gate.resume(with: value)
+                timer.cancel()
             }
         }
     }

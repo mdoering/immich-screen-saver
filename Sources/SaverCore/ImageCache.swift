@@ -59,6 +59,14 @@ public actor ImageCache {
     }
 
     public var usageBytes: Int64 { total }
+
+    /// Bytes of photos, metadata and attachments on disk under `directory`, read without opening the cache:
+    /// nothing is swept or rewritten, so another process (the Options sheet) can ask while the saver runs.
+    public nonisolated static func diskUsage(directory: URL) -> Int64 {
+        let photos = directory.appending(path: "photos", directoryHint: .isDirectory)
+        guard let names = try? FileManager.default.contentsOfDirectory(atPath: photos.path) else { return 0 }
+        return fileSizes(of: names.map { photos.appending(path: $0) })
+    }
     public var count: Int { entries.count }
 
     /// Stores a downscaled image with its metadata, then evicts least recently used
@@ -221,7 +229,7 @@ public actor ImageCache {
         }
         for (id, group) in groups {
             let json = "\(id).json"
-            let images = group.filter { $0 != json && ["heic", "jpg"].contains(($0 as NSString).pathExtension) }
+            let images = group.filter { $0 != json && ["heic", "jpg", "jpeg"].contains(($0 as NSString).pathExtension) }
             if entries[id] == nil, group.contains(json), images.count == 1,
                 let data = try? Data(contentsOf: photosDirectory.appending(path: json)),
                 let metadata = try? JSONDecoder().decode(PhotoMetadata.self, from: data), metadata.id == id

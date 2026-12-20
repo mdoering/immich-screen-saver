@@ -319,6 +319,7 @@ final class SaverEngineTests {
         serveLargeLibrary()
         let engine = makeEngine()
         engine.photoIntervalOverride = 0.6
+        engine.initialOffsetRange = 0...0
         let controller = makeController()
         controller.decoder = { url in
             try? await Task.sleep(for: .milliseconds(400))
@@ -340,6 +341,39 @@ final class SaverEngineTests {
             #expect(gap >= .milliseconds(550) && gap < .milliseconds(850), "gap \(gap)")
         }
         #expect(Set(commits.ids).count == commits.ids.count)
+    }
+
+    /// The first photo goes up as soon as it is ready; the random offset that keeps screens out of step makes it
+    /// stay longer instead of keeping the screen black.
+    @Test func firstPhotoShowsAtOnceAndStaysTheRandomExtra() async throws {
+        serveLargeLibrary()
+        let engine = makeEngine()
+        engine.photoIntervalOverride = 0.3
+        engine.initialOffsetRange = 1...1
+        let layer = CALayer()
+        layer.frame = CGRect(x: 0, y: 0, width: 160, height: 100)
+        let controller = SlideshowController(
+            hostLayer: layer, screenPixelSize: CGSize(width: 320, height: 200), showsOverlay: false)
+        let commits = Commits()
+        var firstMove: Double?
+        controller.didCommit = { _ in
+            commits.times.append(.now)
+            if commits.times.count == 1 {
+                firstMove = layer.sublayers?.last?.animation(forKey: SlideshowController.kenBurnsKey)?.duration
+            }
+        }
+        let started = ContinuousClock.now
+        engine.attach(screen: ScreenID(raw: 1), controller: controller, isPreview: false)
+
+        #expect(await eventually(timeout: .seconds(3)) { commits.times.count >= 2 })
+        engine.detach(screen: ScreenID(raw: 1))
+        await engine.waitUntilStopped()
+
+        let first = try #require(commits.times.first)
+        #expect(first - started < .milliseconds(700), "no black wait for the offset")
+        let gap = try #require(commits.gaps.first)
+        #expect(gap >= .milliseconds(1250) && gap < .milliseconds(1600), "interval plus the extra: \(gap)")
+        #expect(firstMove == 0.3 + 1 + SaverSettings.crossfadeSeconds + SlideScheduler.lateHeadroom)
     }
 
     /// A next photo that comes late finds the previous one still moving: its Ken Burns move lasts past the delay

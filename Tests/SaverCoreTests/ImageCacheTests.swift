@@ -221,6 +221,19 @@ private func blob(_ size: Int) -> Data { Data(repeating: 7, count: size) }
         #expect(!FileManager.default.fileExists(atPath: dir.appending(path: "photos/a.map.png").path))
     }
 
+    /// `Downscaler.fileExtension` names JPEG files "jpeg"; such a photo is re-indexed like any other.
+    @Test(arguments: ["heic", "jpg", "jpeg"])
+    func reopenReindexesEveryImageExtensionTheLoaderWrites(ext: String) async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = ImageCache(directory: dir, limitBytes: 1_000_000)
+        _ = try await cache.store(blob(100), metadata: metadata("a", key: "K"), fileExtension: ext)
+        try FileManager.default.removeItem(at: dir.appending(path: "index.json"))
+
+        let reopened = ImageCache(directory: dir, limitBytes: 1_000_000)
+        #expect(await reopened.randomItem(sourceKey: "K", excluding: [])?.fileURL.pathExtension == ext)
+    }
+
     @Test func missingImageFileDropsEntry() async throws {
         let dir = makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -290,6 +303,22 @@ private func blob(_ size: Int) -> Data { Data(repeating: 7, count: size) }
 
     /// The prefetcher and a screen can load the same photo at once; the second store must not leave a moment
     /// in which the image a screen is about to decode is missing.
+    /// Options reads the usage from another process: it must not open the cache, which would sweep orphans.
+    @Test func diskUsageReadsWithoutTouchingFiles() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        #expect(ImageCache.diskUsage(directory: dir) == 0)
+        let cache = ImageCache(directory: dir, limitBytes: 1_000_000)
+        _ = try await cache.store(blob(1000), metadata: metadata("a"))
+        try await cache.persist()
+        let stray = dir.appending(path: "photos/stray.heic")
+        try blob(500).write(to: stray)
+
+        let usage = ImageCache.diskUsage(directory: dir)
+        #expect(usage == (await cache.usageBytes) + 500)
+        #expect(FileManager.default.fileExists(atPath: stray.path), "nothing is swept")
+    }
+
     /// Photos cached under an earlier source key (another account, or the key format before the server and
     /// account were part of it) are no longer played, but still take part in LRU eviction.
     @Test func photosOfAnOldSourceKeyAreStillEvicted() async throws {
