@@ -12,7 +12,9 @@ let package = Package(
     targets: [
         .target(name: "ImmichKit"),
         .target(name: "SaverCore", dependencies: ["ImmichKit"]),
-        .target(name: "SaverUI", dependencies: ["ImmichKit", "SaverCore"]),
+        .target(
+            name: "SaverUI", dependencies: ["ImmichKit", "SaverCore"],
+            resources: [.process("Resources")]),
         .target(
             name: "TestSupport", dependencies: ["ImmichKit"], path: "Tests/TestSupport",
             resources: [.copy("Fixtures")]),
