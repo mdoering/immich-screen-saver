@@ -24,7 +24,8 @@ public actor ImageCache {
     private let directory: URL
     private let photosDirectory: URL
     private let indexURL: URL
-    private var limitBytes: Int64
+    /// The size limit; the least recently used photos are evicted beyond it.
+    public private(set) var limitBytes: Int64
     private var entries: [String: Entry] = [:]
     private var total: Int64 = 0
     private var lastStamp: Double = 0
@@ -81,6 +82,9 @@ public actor ImageCache {
         markDirty()
         return PhotoItem(metadata: metadata, fileURL: imageURL)
     }
+
+    /// Whether `id` is cached, without marking it as used.
+    public func contains(id: String) -> Bool { entries[id] != nil }
 
     /// The cached photo for `id`, marked as just used.
     public func item(id: String) -> PhotoItem? {

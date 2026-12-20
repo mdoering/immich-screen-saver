@@ -40,6 +40,26 @@ private func blob(_ size: Int) -> Data { Data(repeating: 7, count: size) }
         #expect(await cache.usageBytes > 1000)
     }
 
+    @Test func containsDoesNotTouchRecency() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let probe = ImageCache(directory: dir.appending(path: "probe"), limitBytes: 1_000_000)
+        _ = try await probe.store(blob(1000), metadata: metadata("x"))
+        let perItem = await probe.usageBytes
+
+        let cache = ImageCache(directory: dir.appending(path: "real"), limitBytes: perItem * 5 / 2)
+        _ = try await cache.store(blob(1000), metadata: metadata("a"))
+        _ = try await cache.store(blob(1000), metadata: metadata("b"))
+        #expect(await cache.contains(id: "a"))
+        #expect(await !cache.contains(id: "missing"))
+        _ = try await cache.store(blob(1000), metadata: metadata("c"))
+
+        // contains(id:) did not make a more recent than b, so a is the one evicted.
+        #expect(await !cache.contains(id: "a"))
+        #expect(await cache.contains(id: "b"))
+        #expect(await cache.limitBytes == perItem * 5 / 2)
+    }
+
     @Test func evictsLeastRecentlyUsedWhenOverLimit() async throws {
         let dir = makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }
