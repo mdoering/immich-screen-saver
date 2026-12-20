@@ -10,7 +10,7 @@ final class OverlayModel {
     var message: String?
 }
 
-/// The info line in the bottom-left corner: the mini map (when there is one) followed by the text.
+/// The info line in the bottom-left corner: the mini map (when there is one) above the text, both left-aligned.
 public struct InfoOverlayView: View {
     static let padding = 24.0
 
@@ -23,7 +23,7 @@ public struct InfoOverlayView: View {
     }
 
     public var body: some View {
-        HStack(alignment: .bottom, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             if let text {
                 if let map {
                     Image(decorative: map, scale: 1)

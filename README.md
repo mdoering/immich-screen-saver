@@ -92,7 +92,7 @@ Tested on macOS 26 from inside the screen saver host (details in [docs/host-find
 
 ## Privacy
 
-The saver talks only to your Immich server (the addresses you configure) and to Apple Maps, which provides the close-up map snapshot next to the info line. The home location search in Options also asks Apple Maps; entering coordinates instead sends nothing. The world and country maps are drawn on your Mac from bundled public-domain data. There is no analytics and no other network traffic. Turn off the mini map and no map request is made at all.
+The saver talks only to your Immich server (the addresses you configure) and to Apple Maps, which provides the close-up map snapshot above the info line. The home location search in Options also asks Apple Maps; entering coordinates instead sends nothing. The world and country maps are drawn on your Mac from bundled public-domain data. There is no analytics and no other network traffic. Turn off the mini map and no map request is made at all.
 
 The API key is kept in the Keychain when the screen saver host allows it, otherwise in the saver's preferences. It is sent only to your server, in the `x-api-key` header, and is never logged.
 
