@@ -1,7 +1,7 @@
 PROJECT := ImmichScreenSaver.xcodeproj
 BUILD_DIR := build
 
-.PHONY: test integration project saver devhost install probe
+.PHONY: test integration project saver devhost install
 
 test:
 	swift test
@@ -21,6 +21,3 @@ devhost: project
 
 install: saver
 	scripts/install-saver.sh
-
-probe:
-	xcodebuild -project $(PROJECT) -scheme Probe -configuration Release -derivedDataPath $(BUILD_DIR) build
