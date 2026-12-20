@@ -107,9 +107,17 @@ of scope: the existing Immich Gallery app covers the Apple TV.
     `localDateTime`, `width`, `height`.
   - Face bounding boxes: `AssetFaceResponseDto` (`boundingBoxX1..Y2`,
     `imageWidth`, `imageHeight`), via `GET /api/faces?id=…`.
-  - The owner runs v4. Target v4 and declare it the minimum supported version;
-    older servers get a clear "server too old" message from the connection test
-    (`GET /api/server/version`) rather than undefined behaviour.
+  - **Supported servers: Immich v3.0 and later**, detected automatically with
+    `GET /api/server/version` (no permission needed) on connect. The owner runs
+    v4. Older servers get a clear "server too old" message from the connection
+    test rather than undefined behaviour.
+  - Compared against the v3.0.0 and v3.4.3 specs, every endpoint and field listed
+    here exists unchanged in v3. Differences that matter: `size=original` on the
+    thumbnail endpoint exists in v3 but is removed in v4 (always use
+    `/api/assets/{id}/original` instead); v4 adds `filter` to `RandomSearchDto`
+    and `isPinned` to albums (unused). Keep the version-specific code in one
+    place so later breaking versions can be added there.
+  - Integration tests run against both a v3 and a v4 Docker server.
 - **Server reachability must be general**, because other users' setups differ.
   The owner's server is HTTPS with a public certificate and reachable from
   outside the home network, but the saver must also handle:
@@ -235,7 +243,6 @@ and the mini map become awkward.
 - Face-aware framing for photos that do not match the screen's aspect ratio.
 - Units and date format follow the system locale.
 - No info line in the System Settings preview.
-- Minimum Immich version v4.
 - The album picker lists the user's own albums and albums shared with them.
   "Whole library" means the user's own timeline photos; partner-shared photos are
   left out of the first version.
@@ -246,7 +253,7 @@ and the mini map become awkward.
   extra random photos beyond those being shown (throttled, a few at a time) until
   the cache reaches its size limit, so the offline pool fills in hours rather than
   days. Nothing runs while the saver is not running.
-- Testing: a throwaway Immich v4 in Docker with sample photos (including archived,
+- Testing: throwaway Immich v3 and v4 servers in Docker with sample photos (including archived,
   locked, trashed, favorite, GPS and no-GPS photos and videos) for integration
   tests; the owner's server for manual checks.
 
