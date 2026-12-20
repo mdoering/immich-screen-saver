@@ -28,6 +28,9 @@ public actor ShownHistory {
 
     public var count: Int { orderedIDs.count }
 
+    /// Every id shown since the last reset.
+    public var ids: Set<String> { idSet }
+
     public func contains(_ id: String) -> Bool { idSet.contains(id) }
 
     public func record(_ id: String) {

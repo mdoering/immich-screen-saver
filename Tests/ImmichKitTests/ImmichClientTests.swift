@@ -129,6 +129,21 @@ struct ImmichClientTests {
         #expect(fallback.requests.contains { $0.path == "/api/albums" })
     }
 
+    @Test func connectAgainReprobesPrimaryAfterFallingBack() async throws {
+        let primary = StubServer()
+        primary.fail("/api/server/version", code: .cannotConnectToHost)
+        let fallback = StubServer()
+        fallback.serve(version: "v4")
+        let client = makeClient(primary, fallback: fallback)
+        _ = try await client.connect()
+
+        primary.serve(version: "v4")  // back on the home network
+        _ = try await client.connect()
+        _ = try await client.albums()
+        #expect(primary.requests.contains { $0.path == "/api/albums" })
+        #expect(!fallback.requests.contains { $0.path == "/api/albums" })
+    }
+
     @Test(arguments: [
         URLError.Code.timedOut, .cannotFindHost, .dnsLookupFailed, .networkConnectionLost, .notConnectedToInternet,
     ])

@@ -25,6 +25,7 @@ private func makeTempDir() -> URL {
         #expect(await second.contains("b"))
         #expect(await !second.contains("c"))
         #expect(await second.count == 2)
+        #expect(await second.ids == ["a", "b"])
         #expect(await second.sourceKey == "server|albums")
     }
 
