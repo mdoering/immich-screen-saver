@@ -1,25 +1,34 @@
-/// Timing of one screen's slideshow. Each screen's first photo stays a random extra while, so several screens do
-/// not change in step.
+/// Timing of one screen's slideshow. Several screens take turns: with `count` screens, screen `slot` changes
+/// `slot / count` of an interval after the others' shared starting point, so changes are spread evenly instead of
+/// happening together.
 public struct SlideScheduler: Sendable {
     public let secondsPerPhoto: Double
     public let crossfade: Double
-    public let initialOffsetRange: ClosedRange<Double>
 
-    public init(secondsPerPhoto: Double, crossfade: Double, initialOffsetRange: ClosedRange<Double> = 0...3) {
+    /// A photo shown late (the first one, a slow download) still stays at least this share of an interval
+    /// before its screen's next turn.
+    public static let minimumStayFraction = 0.4
+
+    public init(secondsPerPhoto: Double, crossfade: Double) {
         self.secondsPerPhoto = secondsPerPhoto
         self.crossfade = crossfade
-        self.initialOffsetRange = initialOffsetRange
     }
 
-    /// How much longer than `secondsPerPhoto` the first photo stays: a random value in the offset range. The
-    /// first photo itself goes up as soon as it is ready.
-    public func firstPhotoExtraSeconds(rng: inout some RandomNumberGenerator) -> Double {
-        Double.random(in: initialOffsetRange, using: &rng)
+    /// The timing of a photo that stays `seconds` before the next one.
+    public func staying(_ seconds: Double) -> SlideScheduler {
+        SlideScheduler(secondsPerPhoto: seconds, crossfade: crossfade)
     }
 
-    /// The timing of a photo that stays `extra` seconds longer than usual.
-    public func extended(by extra: Double) -> SlideScheduler {
-        SlideScheduler(secondsPerPhoto: secondsPerPhoto + extra, crossfade: crossfade, initialOffsetRange: initialOffsetRange)
+    /// When the photo shown at `shownAt` gives way, in seconds since the shared starting point: the first of
+    /// this screen's turns (`anchor + slot/count · interval + k · interval`) at least `minimumStayFraction` of an
+    /// interval after `shownAt`. On time, that is exactly one interval later.
+    public func nextChange(shownAt: Double, slot: Int, count: Int) -> Double {
+        let interval = secondsPerPhoto
+        let phase = count > 1 ? Double(min(max(slot, 0), count - 1)) / Double(count) * interval : 0
+        let earliest = shownAt + Self.minimumStayFraction * interval
+        // Small tolerance so a photo shown exactly on its turn gets the following turn, one interval later.
+        let turns = ((earliest - phase) / interval - 1e-9).rounded(.up)
+        return phase + max(turns, 0) * interval
     }
 
     /// Delay between two photos.

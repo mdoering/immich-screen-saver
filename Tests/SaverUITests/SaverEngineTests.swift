@@ -102,7 +102,6 @@ final class SaverEngineTests {
             cacheDirectory: cacheDirectory,
             supportDirectory: supportDirectory,
             clientFactory: { endpoint, key in ImmichClient(endpoint: endpoint, apiKey: key, session: stubbedSession()) })
-        engine.initialOffsetRange = 0...0.2
         return engine
     }
 
@@ -319,7 +318,6 @@ final class SaverEngineTests {
         serveLargeLibrary()
         let engine = makeEngine()
         engine.photoIntervalOverride = 0.6
-        engine.initialOffsetRange = 0...0
         let controller = makeController()
         controller.decoder = { url in
             try? await Task.sleep(for: .milliseconds(400))
@@ -343,37 +341,51 @@ final class SaverEngineTests {
         #expect(Set(commits.ids).count == commits.ids.count)
     }
 
-    /// The first photo goes up as soon as it is ready; the random offset that keeps screens out of step makes it
-    /// stay longer instead of keeping the screen black.
-    @Test func firstPhotoShowsAtOnceAndStaysTheRandomExtra() async throws {
+    /// The first photo goes up as soon as it is ready, and two screens then take turns: each changes once per
+    /// interval, half an interval after the other.
+    @Test func firstPhotoShowsAtOnceAndTwoScreensTakeTurns() async throws {
         serveLargeLibrary()
         let engine = makeEngine()
-        engine.photoIntervalOverride = 0.3
-        engine.initialOffsetRange = 1...1
-        let layer = CALayer()
-        layer.frame = CGRect(x: 0, y: 0, width: 160, height: 100)
-        let controller = SlideshowController(
-            hostLayer: layer, screenPixelSize: CGSize(width: 320, height: 200), showsOverlay: false)
-        let commits = Commits()
-        var firstMove: Double?
-        controller.didCommit = { _ in
-            commits.times.append(.now)
-            if commits.times.count == 1 {
-                firstMove = layer.sublayers?.last?.animation(forKey: SlideshowController.kenBurnsKey)?.duration
-            }
-        }
+        let interval = 0.8
+        engine.photoIntervalOverride = interval
+        let left = makeController()
+        let right = makeController()
+        let leftCommits = Commits()
+        let rightCommits = Commits()
+        left.didCommit = { _ in leftCommits.times.append(.now) }
+        right.didCommit = { _ in rightCommits.times.append(.now) }
         let started = ContinuousClock.now
-        engine.attach(screen: ScreenID(raw: 1), controller: controller, isPreview: false)
+        engine.attach(screen: ScreenID(raw: 1), controller: left, isPreview: false)
+        engine.attach(screen: ScreenID(raw: 2), controller: right, isPreview: false)
 
-        #expect(await eventually(timeout: .seconds(3)) { commits.times.count >= 2 })
+        #expect(await eventually(timeout: .seconds(6)) {
+            leftCommits.times.count >= 4 && rightCommits.times.count >= 4
+        })
         engine.detach(screen: ScreenID(raw: 1))
+        engine.detach(screen: ScreenID(raw: 2))
         await engine.waitUntilStopped()
 
-        let first = try #require(commits.times.first)
-        #expect(first - started < .milliseconds(700), "no black wait for the offset")
-        let gap = try #require(commits.gaps.first)
-        #expect(gap >= .milliseconds(1250) && gap < .milliseconds(1600), "interval plus the extra: \(gap)")
-        #expect(firstMove == 0.3 + 1 + SaverSettings.crossfadeSeconds + SlideScheduler.lateHeadroom)
+        let leftFirst = try #require(leftCommits.times.first)
+        let rightFirst = try #require(rightCommits.times.first)
+        #expect(leftFirst - started < .milliseconds(700), "no black wait for a turn")
+        #expect(rightFirst - started < .milliseconds(700), "no black wait for a turn")
+        // After the first photo, every change of the right screen falls halfway between two of the left's.
+        let anchor = min(leftFirst, rightFirst)
+        func phase(_ instant: ContinuousClock.Instant) -> Double {
+            let parts = (instant - anchor).components
+            let seconds = Double(parts.seconds) + Double(parts.attoseconds) / 1e18
+            return seconds.truncatingRemainder(dividingBy: interval) / interval
+        }
+        for time in leftCommits.times.dropFirst() {
+            let p = phase(time)
+            #expect(p < 0.15 || p > 0.85, "left changes on its turn: \(p)")
+        }
+        for time in rightCommits.times.dropFirst() {
+            #expect(abs(phase(time) - 0.5) < 0.15, "right changes half an interval later: \(phase(time))")
+        }
+        for gap in leftCommits.gaps.dropFirst() + rightCommits.gaps.dropFirst() {
+            #expect(gap > .milliseconds(650) && gap < .milliseconds(950), "one interval: \(gap)")
+        }
     }
 
     /// A next photo that comes late finds the previous one still moving: its Ken Burns move lasts past the delay

@@ -88,8 +88,6 @@ public final class SaverEngine {
     private let supportDirectory: URL
     private let clientFactory: @Sendable (ServerEndpoint, String) -> ImmichClient
 
-    /// The random extra time each screen's first photo stays. Narrowed by tests.
-    var initialOffsetRange: ClosedRange<Double> = 0...3
     /// Wait before asking the queue again after it had nothing.
     var retryDelay: Duration = .seconds(5)
     /// Replaces `secondsPerPhoto` between photos, which settings clamp to at least 5 s. For tests.
@@ -414,7 +412,7 @@ public final class SaverEngine {
         }
         let scheduler = SlideScheduler(
             secondsPerPhoto: photoIntervalOverride ?? pipeline.settings.secondsPerPhoto,
-            crossfade: SaverSettings.crossfadeSeconds, initialOffsetRange: initialOffsetRange)
+            crossfade: SaverSettings.crossfadeSeconds)
         let parts = await partsTask.value
         let queue = parts.queue
         // Per photo: a portrait photo on a landscape screen is fetched tall enough to cover the screen.
@@ -474,25 +472,41 @@ public final class SaverEngine {
                 continue
             }
 
-            // The first photo goes up as soon as it is ready and stays a random extra while, so screens that
-            // start together still change at different moments.
-            var timing = scheduler
+            // The first photo goes up as soon as it is ready; after that each screen changes on its own turn, so
+            // several screens take turns instead of changing together.
             if let due {
                 guard await Self.sleep(until: due) else { return }
-            } else {
-                var rng = SystemRandomNumberGenerator()
-                timing = scheduler.extended(by: scheduler.firstPhotoExtraSeconds(rng: &rng))
             }
             guard !Task.isCancelled, pipeline.connectFailure == nil else { continue }
 
+            let shownAt = ContinuousClock.now
+            let anchor = pipeline.anchor ?? shownAt
+            let turn = turn(of: screen, in: pipeline)
+            let next = scheduler.nextChange(
+                shownAt: Self.seconds(from: anchor, to: shownAt), slot: turn.slot, count: turn.count)
+            let nextDue = anchor + .seconds(next)
+            let timing = scheduler.staying(Self.seconds(from: shownAt, to: nextDue))
+
             controller.showMessage(nil)
             if controller.show(prepared, timing: timing) == .shown {
+                if pipeline.anchor == nil { pipeline.anchor = shownAt }
                 await queue.markShown(item.metadata.id, on: screen)
-                due = .now + .seconds(timing.nextShowDelay())
+                due = nextDue
             } else {
                 await queue.releaseUpcoming(item.metadata.id, on: screen)
             }
         }
+    }
+
+    /// This screen's place among the pipeline's screens, in display-number order, and how many there are.
+    private func turn(of screen: ScreenID, in pipeline: Pipeline) -> (slot: Int, count: Int) {
+        let ordered = pipeline.screens.sorted { $0.raw < $1.raw }
+        return (ordered.firstIndex(of: screen) ?? 0, max(ordered.count, 1))
+    }
+
+    private static func seconds(from start: ContinuousClock.Instant, to end: ContinuousClock.Instant) -> Double {
+        let parts = (end - start).components
+        return Double(parts.seconds) + Double(parts.attoseconds) / 1e18
     }
 
     /// False when cancelled.
@@ -616,6 +630,8 @@ private final class Pipeline {
     /// Starts the prefetcher once connected; main saver only.
     var prefetchStarter: Task<Void, Never>?
     var screens: Set<ScreenID> = []
+    /// When this pipeline's first photo went up: the shared starting point of every screen's turns.
+    var anchor: ContinuousClock.Instant?
 
     init(
         id: Int, settings: SaverSettings, state: EngineState, parts: Task<PipelineParts, Never>?,
