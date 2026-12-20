@@ -52,6 +52,24 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.mdoering.ImmichScreenSaver.DevHost
         INFOPLIST_FILE: DevHost/Info.plist
         GENERATE_INFOPLIST_FILE: NO
+  Probe:
+    type: bundle
+    platform: macOS
+    sources:
+      - path: Spike
+        excludes:
+          - Info.plist
+    dependencies:
+      - sdk: ScreenSaver.framework
+    settings:
+      base:
+        WRAPPER_EXTENSION: saver
+        PRODUCT_NAME: Probe
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.mdoering.ImmichScreenSaver.Probe
+        INFOPLIST_FILE: Spike/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        MACH_O_TYPE: mh_bundle
+        SKIP_INSTALL: YES
 schemes:
   ImmichScreenSaver:
     build:
@@ -63,3 +81,7 @@ schemes:
         DevHost: all
     run:
       config: Debug
+  Probe:
+    build:
+      targets:
+        Probe: all
