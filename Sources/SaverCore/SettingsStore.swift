@@ -15,6 +15,8 @@ public struct DefaultsSettingsStore: SettingsStore, @unchecked Sendable {
     }
 
     public func load() -> SaverSettings {
+        // ScreenSaverDefaults caches per process; pick up what the Options process wrote.
+        defaults.synchronize()
         // A string holds JSON too: that is what `defaults write <domain> settings.v1 '<json>'` stores.
         guard let data = defaults.data(forKey: Self.key) ?? defaults.string(forKey: Self.key).map({ Data($0.utf8) }),
             let settings = try? JSONDecoder().decode(SaverSettings.self, from: data)
@@ -25,5 +27,7 @@ public struct DefaultsSettingsStore: SettingsStore, @unchecked Sendable {
     public func save(_ settings: SaverSettings) {
         guard let data = try? JSONEncoder().encode(settings) else { return }
         defaults.set(data, forKey: Self.key)
+        // ScreenSaverDefaults only reaches disk on synchronize; without it the saver process never sees it.
+        defaults.synchronize()
     }
 }

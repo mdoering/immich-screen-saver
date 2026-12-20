@@ -65,7 +65,8 @@ public struct DefaultsSecretStore: SecretStore, @unchecked Sendable {
     }
 
     public func apiKey() -> String? {
-        defaults.string(forKey: Self.key)
+        defaults.synchronize()
+        return defaults.string(forKey: Self.key)
     }
 
     public func setAPIKey(_ key: String?) {
@@ -74,6 +75,7 @@ public struct DefaultsSecretStore: SecretStore, @unchecked Sendable {
         } else {
             defaults.removeObject(forKey: Self.key)
         }
+        defaults.synchronize()
     }
 }
 

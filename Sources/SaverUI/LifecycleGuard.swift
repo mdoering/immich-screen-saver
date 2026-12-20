@@ -4,9 +4,9 @@ import Foundation
 /// Stops the slideshow when the system says the screen saver is over: `com.apple.screensaver.willstop`,
 /// the Mac going to sleep, or the displays going to sleep. Observing stops when the guard is released.
 ///
-/// The screen saver host is known to keep stale saver instances alive after the saver stops. If the host
-/// findings show that, set `exitAfterWillStop` to true: a non-preview guard then ends the process
-/// `exitDelay` after willstop. It is off until those findings are in.
+/// The screen saver host keeps stale saver instances alive after the saver stops (docs/host-findings.md).
+/// With `exitAfterWillStop` true, a non-preview guard ends the process `exitDelay` after willstop. The saver
+/// bundle turns it on; it is off by default so DevHost and tests never exit.
 @MainActor
 public final class LifecycleGuard {
     public static let willStopNotification = Notification.Name("com.apple.screensaver.willstop")

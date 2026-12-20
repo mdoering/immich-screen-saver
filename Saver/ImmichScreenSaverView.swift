@@ -16,6 +16,10 @@ final class ImmichScreenSaverView: ScreenSaverView {
     private var attachedScreen: ScreenID?
 
     override init?(frame: NSRect, isPreview: Bool) {
+        // macOS 26's host keeps stale instances alive in a lingering process that even keeps a previously
+        // selected saver loaded (docs/host-findings.md): end the full-screen process after willstop. Only in
+        // the .saver bundle, never in DevHost.
+        LifecycleGuard.exitAfterWillStop = Bundle(for: ImmichScreenSaverView.self).bundleURL.pathExtension == "saver"
         super.init(frame: frame, isPreview: isPreview)
         wantsLayer = true
         // Animation is layer-driven; animateOneFrame does nothing.
