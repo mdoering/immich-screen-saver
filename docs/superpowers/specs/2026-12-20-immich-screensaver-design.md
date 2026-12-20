@@ -1,14 +1,16 @@
 # Immich Screen Saver — Design
 
 Date: 2026-12-20
-Status: draft, awaiting approval
+Status: draft, awaiting approval (builder check done)
 
 ## Intent
 
 A native macOS screen saver that shows the photos of a self-hosted Immich server,
 the way Apple's built-in Photos screen saver shows the iCloud Photo Library or
-chosen folders. For personal use on the owner's own Macs (a desktop on the home
-network, and a laptop that is usually at home but sometimes travels). tvOS is out
+chosen folders. Built first for the owner's own Macs (a desktop on the home
+network, and a laptop that is usually at home but sometimes travels), but meant to
+be **reusable by other Immich users**: nothing may assume the owner's particular
+server setup. tvOS is out
 of scope: the existing Immich Gallery app covers the Apple TV.
 
 ## Goals
@@ -54,10 +56,11 @@ of scope: the existing Immich Gallery app covers the Apple TV.
 - Videos and live-photo motion.
 - Other presentation styles (mosaics, tiles, panels). Ken Burns is the only style.
 - Immich **Folders** view as a source, people, tags, date ranges, or search queries.
+- Partner-shared photos ("show in timeline") in "whole library" (first version).
 - Multiple servers or multiple accounts.
 - iCloud Photos / PhotoKit.
-- Public distribution, App Store, localization beyond what the system formatters
-  give for free.
+- App Store distribution, localization beyond what the system formatters give
+  for free.
 
 ## Anti-goals (failure even if it "works")
 
@@ -104,8 +107,24 @@ of scope: the existing Immich Gallery app covers the Apple TV.
     `localDateTime`, `width`, `height`.
   - Face bounding boxes: `AssetFaceResponseDto` (`boundingBoxX1..Y2`,
     `imageWidth`, `imageHeight`), via `GET /api/faces?id=…`.
-  - The owner's server version is not yet known; the builder should confirm it and
-    target it (the current release is v4.0.0).
+  - The owner runs v4. Target v4 and declare it the minimum supported version;
+    older servers get a clear "server too old" message from the connection test
+    (`GET /api/server/version`) rather than undefined behaviour.
+- **Server reachability must be general**, because other users' setups differ.
+  The owner's server is HTTPS with a public certificate and reachable from
+  outside the home network, but the saver must also handle:
+  - plain `http://` servers on a LAN IP or `.local` name — the saver runs inside
+    Apple's `legacyScreenSaver` host, whose App Transport Security rules and Local
+    Network permission the saver does not control. **First task: a spike that
+    establishes what actually works from inside the host on macOS 26** (https
+    public, https self-signed, http LAN IP, http `.local`). Supported cases get
+    handled; unsupported ones get a clear message in Options and a README note
+    (e.g. "use HTTPS with a hostname").
+  - a different URL when away (e.g. a LAN URL at home and a public or Tailscale
+    URL outside): an optional second server URL, tried when the first fails.
+  - Reverse proxies that need their own auth (Cloudflare Access, Authelia, basic
+    auth) and self-signed certificates are out of scope for the first version, but
+    the spike result for self-signed should be documented.
 
 ## Approaches considered
 
@@ -153,6 +172,8 @@ and the mini map become awkward.
      `fullsize`/`original` (decoded and downscaled locally with ImageIO) and
      `preview`, based on what looks sharp on a Retina/5K screen and what the
      server provides.
+   - Besides the photos queued for display, prefetches extra random photos while
+     the saver runs and is online, throttled, until the cache is full.
    - Stores the downscaled image plus a small metadata record (date, timezone,
      place, coordinates, face boxes) in the cache directory.
    - LRU eviction to stay within the cache-size setting.
@@ -178,8 +199,9 @@ and the mini map become awkward.
    - Local level: `MKMapSnapshotter` image around the photo's coordinates; cached
      alongside the photo.
    - A dot marks the photo's location.
-8. **Options sheet** — SwiftUI form: server URL, API key with a "Test connection"
-   button, source (whole library / albums with a searchable multi-select list),
+8. **Options sheet** — SwiftUI form: server URL, optional fallback URL, API key
+   with a "Test connection" button (checks reachability, key permissions and
+   server version, and says which one failed), source (whole library / albums with a searchable multi-select list),
    favorites only, time per photo, info line, home location (search by address
    via MapKit geocoding, or enter coordinates), mini map, cache size with current
    usage and a "Clear cache" button.
@@ -213,6 +235,20 @@ and the mini map become awkward.
 - Face-aware framing for photos that do not match the screen's aspect ratio.
 - Units and date format follow the system locale.
 - No info line in the System Settings preview.
+- Minimum Immich version v4.
+- The album picker lists the user's own albums and albums shared with them.
+  "Whole library" means the user's own timeline photos; partner-shared photos are
+  left out of the first version.
+- If the Options sheet proves unworkable on macOS 26+, the fallback is a settings
+  file in the host's container (documented, with a `defaults write`-style recipe),
+  not a companion app. Switching to approach B needs the owner's approval.
+- Cache filling: while the saver runs and the server is reachable, it downloads
+  extra random photos beyond those being shown (throttled, a few at a time) until
+  the cache reaches its size limit, so the offline pool fills in hours rather than
+  days. Nothing runs while the saver is not running.
+- Testing: a throwaway Immich v4 in Docker with sample photos (including archived,
+  locked, trashed, favorite, GPS and no-GPS photos and videos) for integration
+  tests; the owner's server for manual checks.
 
 ## Left to the builder
 
@@ -223,7 +259,7 @@ and the mini map become awkward.
   installing the saver each time.
 - Choice of image size per screen, decoding pipeline, and memory budget.
 - Exact visual styling of the info line and map.
-- Signing: the saver is for the owner's own Macs. Ad-hoc or personal Developer ID
-  signing is fine; document how to install it on the second Mac (Gatekeeper /
-  quarantine).
+- Signing and releases: ad-hoc signing is fine while developing. Because others
+  should be able to use it, plan for a Developer ID signed and notarized release
+  build (GitHub release) later, and document building from source meanwhile.
 - Source of the country outline data and its size in the bundle.
