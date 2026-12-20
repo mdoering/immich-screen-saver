@@ -1,0 +1,20 @@
+[
+  {
+    "id": "55555555-5555-4555-8555-555555555555",
+    "imageWidth": 4032,
+    "imageHeight": 3024,
+    "boundingBoxX1": 1008,
+    "boundingBoxY1": 756,
+    "boundingBoxX2": 2016,
+    "boundingBoxY2": 1512,
+    "sourceType": "machine-learning",
+    "person": {
+      "id": "66666666-6666-4666-8666-666666666666",
+      "name": "Test",
+      "birthDate": null,
+      "isHidden": false,
+      "thumbnailPath": "/x",
+      "updatedAt": "2024-01-01T00:00:00.000Z"
+    }
+  }
+]

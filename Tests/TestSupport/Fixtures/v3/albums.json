@@ -1,0 +1,30 @@
+[
+  {
+    "id": "a1",
+    "albumName": "Holidays 2019",
+    "description": "",
+    "albumThumbnailAssetId": "22222222-2222-4222-8222-222222222222",
+    "assetCount": 120,
+    "shared": false,
+    "hasSharedLink": false,
+    "isActivityEnabled": true,
+    "createdAt": "2023-05-01T08:00:00.000Z",
+    "updatedAt": "2024-01-01T08:00:00.000Z",
+    "albumUsers": [],
+    "order": "desc"
+  },
+  {
+    "id": "a2",
+    "albumName": "Empty",
+    "description": "",
+    "albumThumbnailAssetId": null,
+    "assetCount": 0,
+    "shared": true,
+    "hasSharedLink": false,
+    "isActivityEnabled": true,
+    "createdAt": "2023-05-01T08:00:00.000Z",
+    "updatedAt": "2024-01-01T08:00:00.000Z",
+    "albumUsers": [],
+    "order": "desc"
+  }
+]

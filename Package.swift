@@ -13,7 +13,9 @@ let package = Package(
         .target(name: "ImmichKit"),
         .target(name: "SaverCore", dependencies: ["ImmichKit"]),
         .target(name: "SaverUI", dependencies: ["ImmichKit", "SaverCore"]),
-        .target(name: "TestSupport", dependencies: ["ImmichKit"], path: "Tests/TestSupport"),
+        .target(
+            name: "TestSupport", dependencies: ["ImmichKit"], path: "Tests/TestSupport",
+            resources: [.copy("Fixtures")]),
         .testTarget(name: "ImmichKitTests", dependencies: ["ImmichKit", "TestSupport"]),
         .testTarget(name: "SaverCoreTests", dependencies: ["SaverCore", "ImmichKit", "TestSupport"]),
         .testTarget(name: "SaverUITests", dependencies: ["SaverUI", "SaverCore", "ImmichKit", "TestSupport"]),
