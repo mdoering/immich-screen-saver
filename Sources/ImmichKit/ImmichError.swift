@@ -21,11 +21,12 @@ public enum ImmichError: Error, Equatable, Sendable {
 }
 
 extension ImmichError {
-    /// The server is reachable but refuses the API key (401) or a permission it lacks (403): retrying will not
-    /// help until the key changes.
-    public var rejectsKey: Bool {
+    /// The server answered but will not serve this saver until the user acts: the API key is refused (401) or
+    /// lacks a permission (403), the server is too old, or App Transport Security blocks the address.
+    /// Retrying in the background will not help.
+    public var needsUser: Bool {
         switch self {
-        case .unauthorized, .forbidden: true
+        case .unauthorized, .forbidden, .serverTooOld, .insecureTransportBlocked: true
         default: false
         }
     }

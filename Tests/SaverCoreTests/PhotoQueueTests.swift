@@ -131,36 +131,86 @@ private func ids(_ prefix: String, _ count: Int) -> [String] { (0..<count).map {
         source.setFailing(true, with: .unauthorized)
         let queue = env.queue(source)
 
-        #expect(await queue.next(for: screenA, maxPixelSize: 64, wantFaces: false) == nil)
+        #expect(await queue.nextPhoto(for: screenA, maxPixelSize: 64, wantFaces: false) == .needsUser(.unauthorized))
         #expect(await queue.lastSourceError == .unauthorized)
         #expect(await queue.isOffline == false)
         #expect(source.reconnectCalls == 0)
 
-        // Each call asks the source again; the first success clears the error.
+        // Each call asks the source again; a successful call clears the error.
         source.setFailing(false)
-        #expect(await queue.next(for: screenA, maxPixelSize: 64, wantFaces: false) != nil)
+        guard case .photo(_, offline: false) = await queue.nextPhoto(for: screenA, maxPixelSize: 64, wantFaces: false)
+        else {
+            Issue.record("expected a photo once the key works")
+            return
+        }
         #expect(await queue.lastSourceError == nil)
+    }
+
+    @Test func rejectedKeyHandsOutAndRecordsNoCachedPhoto() async throws {
+        let env = Env()
+        defer { env.cleanUp() }
+        try await env.seedCache("c1", sourceKey: "K")
+        let source = FakeSource(ids: ids("p", 5))
+        source.setFailing(true, with: .forbidden(permission: "asset.read"))
+        let queue = env.queue(source)
+
+        #expect(await queue.next(for: screenA, maxPixelSize: 64, wantFaces: false) == nil)
+        #expect(await !env.history.contains("c1"))
+        #expect(await queue.currentlyShown().isEmpty)
+    }
+
+    @Test func serverThatNeedsTheUserIsNotOffline() async throws {
+        for error in [ImmichError.serverTooOld(ServerVersion(major: 2, minor: 0, patch: 0)), .insecureTransportBlocked] {
+            let env = Env()
+            defer { env.cleanUp() }
+            let source = FakeSource(ids: ids("p", 5))
+            source.setFailing(true, with: error)
+            let queue = env.queue(source)
+            #expect(await queue.nextPhoto(for: screenA, maxPixelSize: 64, wantFaces: false) == .needsUser(error))
+            #expect(await queue.isOffline == false)
+        }
     }
 
     @Test func otherSourceErrorsAreRecordedToo() async throws {
         let env = Env()
         defer { env.cleanUp() }
         let queue = env.queue(FakeSource(ids: ids("p", 5), failing: true))
-        #expect(await queue.next(for: screenA, maxPixelSize: 64, wantFaces: false) == nil)
+        #expect(await queue.nextPhoto(for: screenA, maxPixelSize: 64, wantFaces: false) == .nothing(offline: true))
         #expect(await queue.lastSourceError == .unreachable(underlying: "test"))
         #expect(await queue.isOffline)
     }
 
-    @Test func rejectedKeyOnImageLoadDoesNotSkipThePhoto() async throws {
+    @Test func rejectedKeyOnImageLoadKeepsThePhotoAndClearsOnTheNextLoad() async throws {
         let env = Env()
         defer { env.cleanUp() }
         let queue = env.queue(
-            FakeSource(ids: ["p0"], script: [["p0"]]), failingIDs: ["p0"], failure: .forbidden(permission: "asset.view"))
+            FakeSource(ids: ["p0", "p1", "p2"], script: [["p0", "p1", "p2"]]), failingIDs: ["p1"],
+            failure: .forbidden(permission: "asset.view"))
 
-        #expect(await queue.next(for: screenA, maxPixelSize: 64, wantFaces: false) == nil)
-        #expect(await queue.lastSourceError == .forbidden(permission: "asset.view"))
-        #expect(await !env.history.contains("p0"), "the photo is not broken, the key is")
+        #expect(await queue.next(for: screenA, maxPixelSize: 64, wantFaces: false)?.metadata.id == "p0")
+        #expect(
+            await queue.nextPhoto(for: screenA, maxPixelSize: 64, wantFaces: false)
+                == .needsUser(.forbidden(permission: "asset.view")))
+        #expect(await !env.history.contains("p1"), "the photo is not broken, the key is")
         #expect(await queue.isOffline == false)
+
+        // The next call loads a buffered photo: the error of the previous call is gone.
+        #expect(await queue.next(for: screenA, maxPixelSize: 64, wantFaces: false)?.metadata.id == "p2")
+        #expect(await queue.lastSourceError == nil)
+        #expect(await env.history.ids == ["p0", "p2"])
+    }
+
+    @Test func reconnectRefusedByTheServerEndsOfflineMode() async throws {
+        let env = Env()
+        defer { env.cleanUp() }
+        let source = FakeSource(ids: ids("p", 5), failing: true)
+        let queue = env.queue(source, retryInterval: .zero)
+        #expect(await queue.nextPhoto(for: screenA, maxPixelSize: 64, wantFaces: false) == .nothing(offline: true))
+
+        source.setFailing(true, with: .unauthorized)
+        _ = await queue.nextPhoto(for: screenA, maxPixelSize: 64, wantFaces: false)
+        #expect(await eventually { await queue.isOffline == false })
+        #expect(await queue.nextPhoto(for: screenA, maxPixelSize: 64, wantFaces: false) == .needsUser(.unauthorized))
     }
 
     @Test func servesFromCacheWhenSourceFails() async throws {

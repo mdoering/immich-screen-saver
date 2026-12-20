@@ -362,24 +362,26 @@ public final class SaverEngine {
                 return
             }
             if holdsPhoto { await parts.queue.release(screen: screen) }
-            let item = await parts.queue.next(for: screen, maxPixelSize: maxPixelSize, wantFaces: true)
-            holdsPhoto = item != nil
-            let offline = await parts.queue.isOffline
-            let sourceError = await parts.queue.lastSourceError
+            let outcome = await parts.queue.nextPhoto(for: screen, maxPixelSize: maxPixelSize, wantFaces: true)
+            if case .photo = outcome { holdsPhoto = true } else { holdsPhoto = false }
             guard !Task.isCancelled, pipeline.connectFailure == nil else { continue }
 
-            if let sourceError, sourceError.rejectsKey {
-                // A key revoked mid-run: say so rather than play on; keep asking in case it is restored.
-                pipeline.state = .failed(sourceError)
-                controller.showMessage(Self.message(for: sourceError))
+            let item: PhotoItem
+            switch outcome {
+            case .needsUser(let error):
+                // A key revoked mid-run, say: show why rather than play on; keep asking in case it is fixed.
+                pipeline.state = .failed(error)
+                controller.showMessage(Self.message(for: error))
                 guard await Self.sleep(for: retryDelay) else { return }
                 continue
-            }
-            if pipeline.state != .connecting { pipeline.state = offline ? .offline : .running }
-            guard let item else {
+            case .nothing(let offline):
+                if pipeline.state != .connecting { pipeline.state = offline ? .offline : .running }
                 controller.showMessage(offline ? Self.offlineMessage : Self.noPhotosMessage)
                 guard await Self.sleep(for: retryDelay) else { return }
                 continue
+            case .photo(let photo, let offline):
+                if pipeline.state != .connecting { pipeline.state = offline ? .offline : .running }
+                item = photo
             }
             if isFirstPhoto {
                 // The random offset starts once a photo is ready, so screens stay out of step after a slow start.

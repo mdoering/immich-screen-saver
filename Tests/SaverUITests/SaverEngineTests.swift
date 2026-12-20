@@ -58,6 +58,13 @@ private func eventually(timeout: Duration = .seconds(2), _ condition: () async -
     return await condition()
 }
 
+/// The photos a controller was asked to decode, i.e. actually put on screen.
+private final class ShownPhotos: Sendable {
+    private let stored = Mutex<Set<String>>([])
+    var ids: Set<String> { stored.withLock { $0 } }
+    func record(_ id: String) { _ = stored.withLock { $0.insert(id) } }
+}
+
 /// The two image ids in the v4 `random` fixture (the third asset is a video).
 private let fixtureImageIDs = ["22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333"]
 
@@ -131,7 +138,7 @@ final class SaverEngineTests {
         #expect(await eventually(timeout: .seconds(4)) { left.lastShownID != nil && right.lastShownID != nil })
         #expect(left.lastShownID != right.lastShownID)
         #expect(Set([left.lastShownID, right.lastShownID].compactMap { $0 }).isSubset(of: fixtureImageIDs))
-        #expect(engine.state == .running)
+        #expect(await eventually { engine.state == .running })
         #expect(left.overlayModel.message == nil)
 
         engine.detach(screen: ScreenID(raw: 1))
@@ -219,7 +226,7 @@ final class SaverEngineTests {
         engine.attach(screen: ScreenID(raw: 1), controller: controller, isPreview: false)
 
         #expect(await eventually { controller.overlayModel.message == "Can't reach your Immich server. Retrying…" })
-        #expect(engine.state == .offline)
+        #expect(await eventually { engine.state == .offline })
 
         engine.detach(screen: ScreenID(raw: 1))
         await engine.waitUntilStopped()
@@ -244,27 +251,55 @@ final class SaverEngineTests {
         await engine.waitUntilStopped()
     }
 
-    @Test func revokedKeyMidRunShowsUnauthorizedMessageUntilItWorksAgain() async throws {
-        serveLibrary()
-        let engine = makeEngine()
-        engine.photoIntervalOverride = 0.05
-        engine.retryDelay = .milliseconds(50)
-        let controller = makeController()
-        engine.attach(screen: ScreenID(raw: 1), controller: controller, isPreview: false)
-        #expect(await eventually(timeout: .seconds(4)) { controller.lastShownID != nil })
-        #expect(engine.state == .running)
+    /// Fifteen images, so the queue buffers more than ten of them after its first batch.
+    private let largeLibraryIDs = (1...15).map { String(format: "img-%02d", $0) }
 
-        for key in ["/api/albums", "/api/search/random"] + fixtureImageIDs.map({ "/api/assets/\($0)/thumbnail" }) {
+    private func serveLargeLibrary() {
+        server.serve(version: "v4")
+        let assets = largeLibraryIDs.map { #"{"id":"\#($0)","type":"IMAGE","isFavorite":false,"width":16,"height":12}"# }
+        server.respond("/api/search/random", json: "[\(assets.joined(separator: ","))]")
+        let jpeg = encodedImage(width: 16, height: 12, type: .jpeg)
+        for id in largeLibraryIDs { server.respond("/api/assets/\(id)/thumbnail", body: jpeg) }
+    }
+
+    private func revokeKey() {
+        for key in ["/api/albums", "/api/search/random"] + largeLibraryIDs.map({ "/api/assets/\($0)/thumbnail" }) {
             server.respond(key, status: 401)
         }
+    }
+
+    @Test func revokedKeyMidRunShowsUnauthorizedMessageUntilItWorksAgain() async throws {
+        serveLargeLibrary()
+        let engine = makeEngine()
+        engine.photoIntervalOverride = 0.3
+        engine.retryDelay = .milliseconds(200)
+        let controller = makeController()
+        let shown = ShownPhotos()
+        controller.decoder = { url in
+            shown.record(url.deletingPathExtension().lastPathComponent)
+            return await SlideshowController.decodeImage(at: url)
+        }
+        engine.attach(screen: ScreenID(raw: 1), controller: controller, isPreview: false)
+        #expect(await eventually(timeout: .seconds(4)) { shown.ids.count >= 2 })
+        #expect(await eventually { engine.state == .running })
+        let parts = try #require(await engine.parts(isPreview: false))
+
+        revokeKey()
         #expect(await eventually {
             controller.overlayModel.message == "Your Immich server rejected the API key. Open Options to enter a valid key."
         })
         #expect(engine.state == .failed(.unauthorized))
         #expect(engine.activeLoopCount == 1, "the screen keeps checking")
+        #expect(await parts.history.ids.isSubset(of: shown.ids), "only photos that were shown count as shown")
 
-        serveLibrary()
-        #expect(await eventually { controller.overlayModel.message == nil && engine.state == .running })
+        // Back within about one retry, although more than ten photos are still buffered.
+        let countBeforeRestore = shown.ids.count
+        serveLargeLibrary()
+        #expect(await eventually(timeout: .milliseconds(800)) {
+            controller.overlayModel.message == nil && shown.ids.count > countBeforeRestore
+        })
+        #expect(await parts.history.ids.isSubset(of: shown.ids))
+        #expect(await eventually { engine.state == .running })
 
         engine.detach(screen: ScreenID(raw: 1))
         await engine.waitUntilStopped()
@@ -287,7 +322,7 @@ final class SaverEngineTests {
         engine.attach(screen: ScreenID(raw: 1), controller: controller, isPreview: false)
 
         #expect(await eventually(timeout: .seconds(4)) { controller.lastShownID == "cached" })
-        #expect(engine.state == .offline)
+        #expect(await eventually { engine.state == .offline })
         #expect(controller.overlayModel.message == nil)
 
         engine.detach(screen: ScreenID(raw: 1))
@@ -326,7 +361,7 @@ final class SaverEngineTests {
 
         #expect(await eventually(timeout: .seconds(4)) { controller.lastShownID != nil })
         #expect(await eventually { engine.activeLoopCount == 1 })
-        #expect(engine.state == .running)
+        #expect(await eventually { engine.state == .running })
 
         engine.detach(screen: ScreenID(raw: 1), controller: controller)
         await engine.waitUntilStopped()

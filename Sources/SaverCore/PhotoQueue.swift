@@ -52,13 +52,25 @@ public actor PhotoQueue {
     private var unsavedCount = 0
     private var isShutDown = false
 
-    /// True when the last source call failed for want of a network. A rejected key does not count: the server
-    /// answered, and the queue keeps asking it on every call.
+    /// True when the last source call failed for want of a network. An error that needs the user
+    /// (`ImmichError.needsUser`) does not count: the server answered, and the queue asks it again on every call.
     public private(set) var isOffline = false
 
-    /// The error of the last failed source call or image load, cleared by the next successful source call.
-    /// A key rejection (`ImmichError.rejectsKey`) is surfaced here instead of turning the queue offline.
+    /// The source or image error the latest `nextPhoto`/`next` call ran into, if any; cleared when a call
+    /// starts. Informational: calls for several screens interleave, so act on `nextPhoto`'s outcome instead.
     public private(set) var lastSourceError: ImmichError?
+
+    /// What one `nextPhoto` call produced.
+    public enum Outcome: Sendable, Equatable {
+        /// A photo, now on `screen`'s account and recorded as shown. `offline` tells whether it came from the
+        /// cache because the source is out of reach.
+        case photo(PhotoItem, offline: Bool)
+        /// Nothing to show: neither source nor cache had a photo, or the call was cancelled or shut down.
+        case nothing(offline: Bool)
+        /// The server refused this call for a reason only the user can fix (`ImmichError.needsUser`).
+        /// Nothing was handed out or recorded.
+        case needsUser(ImmichError)
+    }
 
     public init(
         source: any PhotoSource, history: ShownHistory, cache: ImageCache, loader: ImageLoader,
@@ -75,12 +87,22 @@ public actor PhotoQueue {
     }
 
     /// The next unseen photo that is not on another screen, loaded and cached; from the cache when the
-    /// source fails. Nil only when neither the source nor the cache has anything, when cancelled, or
-    /// after `shutdown()`.
+    /// source fails. Nil when `nextPhoto` has no photo.
     public func next(for screen: ScreenID, maxPixelSize: Int, wantFaces: Bool) async -> PhotoItem? {
-        guard !isShutDown else { return nil }
+        if case .photo(let item, _) = await nextPhoto(for: screen, maxPixelSize: maxPixelSize, wantFaces: wantFaces) {
+            return item
+        }
+        return nil
+    }
+
+    /// The next unseen photo that is not on another screen, loaded and cached; from the cache when the source
+    /// is out of reach. When the server refuses the call for a reason only the user can fix, nothing is handed
+    /// out (not even a cached photo) and nothing is recorded.
+    public func nextPhoto(for screen: ScreenID, maxPixelSize: Int, wantFaces: Bool) async -> Outcome {
+        lastSourceError = nil
+        guard !isShutDown else { return .nothing(offline: isOffline) }
         await adoption.value
-        guard !isShutDown else { return nil }
+        guard !isShutDown else { return .nothing(offline: isOffline) }
         if isOffline {
             startRetryIfDue()
         } else {
@@ -89,6 +111,9 @@ public actor PhotoQueue {
                 switch await pickFromSource(for: screen) {
                 case .nothing:
                     break loading
+                case .needsUser(let error):
+                    lastSourceError = error
+                    return .needsUser(error)
                 case .keepOwn(let id):
                     if let item = await cache.item(id: id) { return await deliver(item, to: screen) }
                     break loading
@@ -100,7 +125,7 @@ public actor PhotoQueue {
                         return await deliver(item, to: screen)
                     } catch {
                         reserved.remove(asset.id)
-                        if Task.isCancelled || error is CancellationError { return nil }
+                        if Task.isCancelled || error is CancellationError { return .nothing(offline: isOffline) }
                         if let immichError = error as? ImmichError, case .unreachable = immichError {
                             // The network is gone, not the photo: keep it for later and play from the cache.
                             lastSourceError = immichError
@@ -108,11 +133,11 @@ public actor PhotoQueue {
                             buffer.append(asset)
                             break loading
                         }
-                        if let immichError = error as? ImmichError, immichError.rejectsKey {
-                            // The key is refused, not the photo: keep it and report the error.
+                        if let immichError = error as? ImmichError, immichError.needsUser {
+                            // The server refuses us, not the photo: keep it for later and report the error.
                             lastSourceError = immichError
                             buffer.append(asset)
-                            break loading
+                            return .needsUser(immichError)
                         }
                         // A broken photo: skip it for the rest of this history cycle.
                         await history.record(asset.id)
@@ -121,7 +146,7 @@ public actor PhotoQueue {
                 }
             }
         }
-        if Task.isCancelled { return nil }
+        if Task.isCancelled { return .nothing(offline: isOffline) }
         return await fromCache(for: screen)
     }
 
@@ -152,6 +177,8 @@ public actor PhotoQueue {
         /// Nothing free: show the screen's own photo again.
         case keepOwn(String)
         case nothing
+        /// The source refused the call for a reason only the user can fix.
+        case needsUser(ImmichError)
     }
 
     /// What `screen` should show next from the source. Only called while online.
@@ -172,7 +199,10 @@ public actor PhotoQueue {
             }
             if exhausted { break }
 
-            guard fetches < Self.maxFetchesPerCall, let batch = await fetchBatch(), !batch.isEmpty else { break }
+            guard fetches < Self.maxFetchesPerCall else { break }
+            let fetched = await fetchBatch()
+            if case .needsUser(let error) = fetched { return .needsUser(error) }
+            guard case .batch(let batch) = fetched, !batch.isEmpty else { break }
             fetches += 1
             var unseen: [Asset] = []
             for asset in batch where !(await history.contains(asset.id)) { unseen.append(asset) }
@@ -231,12 +261,9 @@ public actor PhotoQueue {
             var known = Set(buffer.map(\.id))
             buffer.append(contentsOf: batch.filter { known.insert($0.id).inserted })
             isOffline = false
-            lastSourceError = nil
         case .failure(let error):
-            let immichError = error as? ImmichError
-            if immichError != nil { lastSourceError = immichError }
-            if immichError?.rejectsKey == true {
-                // Reachable again, but the key is refused: ask on every call and let the error surface.
+            if (error as? ImmichError)?.needsUser == true {
+                // Reachable again, but refused: ask on every call, so each call reports the error itself.
                 isOffline = false
             } else {
                 lastSourceFailure = clock.now
@@ -244,19 +271,28 @@ public actor PhotoQueue {
         }
     }
 
-    private func fetchBatch() async -> [Asset]? {
+    private enum Fetch {
+        case batch([Asset])
+        /// Cancelled, or the source is out of reach (the queue is now offline).
+        case failed
+        case needsUser(ImmichError)
+    }
+
+    private func fetchBatch() async -> Fetch {
         do {
             let batch = try await source.randomBatch(size: batchSize)
             isOffline = false
-            lastSourceError = nil
-            return batch
+            return .batch(batch)
         } catch is CancellationError {
-            return nil
+            return .failed
         } catch {
             let immichError = error as? ImmichError
-            if immichError != nil { lastSourceError = immichError }
-            if immichError?.rejectsKey != true { noteSourceFailure() }
-            return nil
+            if let immichError {
+                lastSourceError = immichError
+                if immichError.needsUser { return .needsUser(immichError) }
+            }
+            noteSourceFailure()
+            return .failed
         }
     }
 
@@ -276,7 +312,7 @@ public actor PhotoQueue {
 
     /// A cached photo for this source: unseen and not on a screen if possible, then any not on a screen,
     /// then this screen's own photo again, then any not being downloaded for another screen.
-    private func fromCache(for screen: ScreenID) async -> PhotoItem? {
+    private func fromCache(for screen: ScreenID) async -> Outcome {
         let seen = await history.ids
         if let item = await randomCached(excluding: { seen.union(self.busyIDs()) }) {
             return await deliver(item, to: screen)
@@ -287,7 +323,9 @@ public actor PhotoQueue {
         if let own = onScreen[screen], let item = await cache.item(id: own) {
             return await deliver(item, to: screen)
         }
-        guard let item = await cache.randomItem(sourceKey: sourceKey, excluding: reserved) else { return nil }
+        guard let item = await cache.randomItem(sourceKey: sourceKey, excluding: reserved) else {
+            return .nothing(offline: isOffline)
+        }
         return await deliver(item, to: screen)
     }
 
@@ -311,11 +349,12 @@ public actor PhotoQueue {
         !reserved.contains(id) && !onScreen.values.contains(id)
     }
 
-    /// Hands `item` to `screen`, unless the call was cancelled or the queue shut down meanwhile.
-    private func deliver(_ item: PhotoItem, to screen: ScreenID) async -> PhotoItem? {
-        guard !Task.isCancelled, !isShutDown else { return nil }
+    /// Hands `item` to `screen` and records it as shown, unless the call was cancelled or the queue shut down
+    /// meanwhile.
+    private func deliver(_ item: PhotoItem, to screen: ScreenID) async -> Outcome {
+        guard !Task.isCancelled, !isShutDown else { return .nothing(offline: isOffline) }
         await handOut(item.metadata.id, to: screen)
-        return item
+        return .photo(item, offline: isOffline)
     }
 
     private func handOut(_ id: String, to screen: ScreenID) async {
