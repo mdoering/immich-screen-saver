@@ -290,6 +290,26 @@ private func blob(_ size: Int) -> Data { Data(repeating: 7, count: size) }
 
     /// The prefetcher and a screen can load the same photo at once; the second store must not leave a moment
     /// in which the image a screen is about to decode is missing.
+    /// Photos cached under an earlier source key (another account, or the key format before the server and
+    /// account were part of it) are no longer played, but still take part in LRU eviction.
+    @Test func photosOfAnOldSourceKeyAreStillEvicted() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let probe = ImageCache(directory: makeTempDir(), limitBytes: .max)
+        _ = try await probe.store(blob(1000), metadata: metadata("x", key: "albums=;fav=0"))
+        let entrySize = await probe.usageBytes
+
+        // Room for two entries (the longer key makes the new ones slightly bigger), not three.
+        let cache = ImageCache(directory: dir, limitBytes: entrySize * 2 + 200)
+        _ = try await cache.store(blob(1000), metadata: metadata("old", key: "albums=;fav=0"))
+        _ = try await cache.store(blob(1000), metadata: metadata("new1", key: "server=a:443;account=1;albums=;fav=0"))
+        _ = try await cache.store(blob(1000), metadata: metadata("new2", key: "server=a:443;account=1;albums=;fav=0"))
+
+        #expect(await !cache.contains(id: "old"))
+        #expect(await cache.count == 2)
+        #expect(await cache.randomItem(sourceKey: "server=a:443;account=1;albums=;fav=0", excluding: []) != nil)
+    }
+
     @Test func restoringSamePhotoNeverRemovesItsImageFile() async throws {
         let dir = makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

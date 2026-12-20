@@ -59,9 +59,21 @@ public struct OptionsView: View {
 
     @ViewBuilder private var connectionStatus: some View {
         switch model.connectionResult {
-        case .ok(let version, let count)?:
-            Label("Connected to Immich \(version.description) · ^[\(count) album](inflect: true)", systemImage: "checkmark.circle.fill")
-                .foregroundStyle(.green)
+        case .ok(let version, let count, let note)?:
+            VStack(alignment: .leading, spacing: 2) {
+                if let count {
+                    Label("Connected to Immich \(version.description) · ^[\(count) album](inflect: true)", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                } else {
+                    Label("Connected to Immich \(version.description)", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                }
+                if let note {
+                    Text(note)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
         case .failed(let message)?:
             Label(message, systemImage: "exclamationmark.triangle.fill")
                 .foregroundStyle(.red)

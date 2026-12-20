@@ -5,7 +5,8 @@ import ImmichKit
 /// What the renderer needs to know about a cached photo.
 public struct PhotoMetadata: Codable, Sendable, Equatable {
     public let id: String
-    /// Identifies the photo source (server, albums, favorites filter) this photo was picked for.
+    /// Identifies the photo source (server, account, albums, favorites filter) this photo was picked for:
+    /// `SaverSettings.sourceKey(apiKey:)`.
     public let sourceKey: String
     /// Immich's `localDateTime`: a wall-clock time encoded as UTC, so format it in UTC.
     public let takenLocal: Date?

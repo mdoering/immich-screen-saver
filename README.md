@@ -50,7 +50,7 @@ The build is signed ad hoc, which is fine for a bundle you built on the Mac that
 2. Click **Options...** and fill in:
    - **Address**: your server, for example `https://immich.example.com`.
    - **Fallback address** (optional): tried when the first address cannot be reached, for example a different address when you are away from home.
-   - **API key**: the key from above. Click **Test Connection**; it checks the address, the key, its permissions and the server version, and says which one failed.
+   - **API key**: the key from above. Click **Test Connection**: it checks that the address answers and the server version, then, with the key, lists your albums (`album.read`), picks a random photo the way the saver does (`asset.read`) and loads its preview (`asset.view`). It names whatever fails. Without `album.read` it still says "Connected", with a note, as long as you show the whole library.
    - **Photos**: whole library or selected albums (loaded after a successful test), and favorites only.
    - **Display**: seconds per photo (default 10), info line, mini map, a home location (search for a place) and the cache size (default 2 GB).
 3. Click **Save**. The preview in System Settings starts showing photos.

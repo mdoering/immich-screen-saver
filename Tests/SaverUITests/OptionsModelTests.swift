@@ -156,25 +156,125 @@ private struct Rig {
         }
     }
 
-    @Test func successfulTestLoadsAlbums() async {
-        let server = StubServer()
+    /// The first image in the v4 `random` fixture.
+    private static let fixtureImageID = "22222222-2222-4222-8222-222222222222"
+
+    /// Serves the v4 fixtures plus a preview for the first random photo.
+    private func serveFullAccess(_ server: StubServer) {
         server.serve(version: "v4")
+        server.respond("/api/assets/\(Self.fixtureImageID)/thumbnail", body: Data([0xFF, 0xD8]))
+    }
+
+    @Test func successfulTestChecksEveryPermissionAndLoadsAlbums() async throws {
+        let server = StubServer()
+        serveFullAccess(server)
         let rig = Rig()
         rig.model.serverURLText = server.baseURL.absoluteString
         rig.model.apiKey = " key "
 
         let result = await rig.model.testConnection()
 
-        guard case .ok(let version, let count) = result else {
+        guard case .ok(let version, let count, let note) = result else {
             Issue.record("expected ok, got \(result)")
             return
         }
         #expect(version >= .minimumSupported)
         #expect(count == rig.model.albums.count)
-        #expect(count > 0)
+        #expect((count ?? 0) > 0)
+        #expect(note == nil)
         #expect(rig.model.connectionResult == result)
         // The key is sent trimmed, and the authenticated album call proves it works.
         #expect(server.requests.contains { $0.path == "/api/albums" && $0.header("x-api-key") == "key" })
+        // asset.read: a random photo with the saver's own filter.
+        let search = try #require(server.requests.first { $0.path == "/api/search/random" })
+        let searchBody = try #require(search.body)
+        let body = try #require(try JSONSerialization.jsonObject(with: searchBody) as? [String: Any])
+        #expect(body["size"] as? Int == 1)
+        #expect(body["type"] as? String == "IMAGE")
+        #expect(body["visibility"] as? String == "timeline")
+        // asset.view: that photo's preview.
+        #expect(server.requests.contains {
+            $0.path == "/api/assets/\(Self.fixtureImageID)/thumbnail" && $0.query == "size=preview"
+        })
+    }
+
+    @Test func albumsThatCannotBeListedAreANoteForTheWholeLibrary() async {
+        let server = StubServer()
+        serveFullAccess(server)
+        let forbidden = #"{"message":"Missing required permission: album.read"}"#
+        server.respond("/api/albums", status: 403, json: forbidden)
+        server.respond("/api/albums?shared=true", status: 403, json: forbidden)
+        let rig = Rig()
+        rig.model.serverURLText = server.baseURL.absoluteString
+        rig.model.apiKey = "key"
+        rig.model.useAlbums = false
+
+        let result = await rig.model.testConnection()
+
+        guard case .ok(_, let count, let note) = result else {
+            Issue.record("expected ok, got \(result)")
+            return
+        }
+        #expect(count == nil)
+        #expect(note == "Albums can't be listed: the API key is missing the \"album.read\" permission.")
+        #expect(server.requests.contains { $0.path == "/api/search/random" }, "the photo checks still run")
+    }
+
+    @Test func albumsThatCannotBeListedFailTheTestWhenAlbumsAreChosen() async {
+        let server = StubServer()
+        serveFullAccess(server)
+        let forbidden = #"{"message":"Missing required permission: album.read"}"#
+        server.respond("/api/albums", status: 403, json: forbidden)
+        server.respond("/api/albums?shared=true", status: 403, json: forbidden)
+        let rig = Rig()
+        rig.model.serverURLText = server.baseURL.absoluteString
+        rig.model.apiKey = "key"
+        rig.model.useAlbums = true
+
+        #expect(
+            await rig.model.testConnection()
+                == .failed(message: "The API key is missing the \"album.read\" permission."))
+    }
+
+    @Test func missingAssetReadFailsTheTest() async {
+        let server = StubServer()
+        serveFullAccess(server)
+        server.respond("/api/search/random", status: 403, json: #"{"message":"Missing required permission: asset.read"}"#)
+        let rig = Rig()
+        rig.model.serverURLText = server.baseURL.absoluteString
+        rig.model.apiKey = "key"
+
+        #expect(
+            await rig.model.testConnection()
+                == .failed(message: "The API key is missing the \"asset.read\" permission."))
+    }
+
+    @Test func missingAssetViewFailsTheTest() async {
+        let server = StubServer()
+        serveFullAccess(server)
+        server.respond(
+            "/api/assets/\(Self.fixtureImageID)/thumbnail", status: 403,
+            json: #"{"message":"Missing required permission: asset.view"}"#)
+        let rig = Rig()
+        rig.model.serverURLText = server.baseURL.absoluteString
+        rig.model.apiKey = "key"
+
+        #expect(
+            await rig.model.testConnection()
+                == .failed(message: "The API key is missing the \"asset.view\" permission."))
+    }
+
+    @Test func aMissingPreviewOfOnePhotoDoesNotFailTheTest() async {
+        let server = StubServer()
+        server.serve(version: "v4")  // no thumbnail stub: 404
+        let rig = Rig()
+        rig.model.serverURLText = server.baseURL.absoluteString
+        rig.model.apiKey = "key"
+
+        guard case .ok = await rig.model.testConnection() else {
+            Issue.record("a 404 for one photo says nothing about the key")
+            return
+        }
     }
 
     @Test func rejectedKeyFailsTheTest() async {

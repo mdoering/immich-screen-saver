@@ -442,7 +442,7 @@ final class SaverEngineTests {
         let settings = SaverSettings(serverURL: server.baseURL, secondsPerPhoto: 5)
         let cache = ImageCache(directory: cacheDirectory.appending(path: "main"), limitBytes: 10_000_000)
         let metadata = PhotoMetadata(
-            id: id, sourceKey: settings.sourceKey, takenLocal: nil, city: nil, state: nil, country: nil,
+            id: id, sourceKey: settings.sourceKey(apiKey: "test-key"), takenLocal: nil, city: nil, state: nil, country: nil,
             latitude: nil, longitude: nil, pixelWidth: 16, pixelHeight: 12, faces: [])
         _ = try await cache.store(encodedImage(width: 16, height: 12, type: .jpeg), metadata: metadata, fileExtension: "jpg")
         try await cache.persist()
@@ -495,7 +495,7 @@ final class SaverEngineTests {
         let settings = SaverSettings(serverURL: server.baseURL, secondsPerPhoto: 5)
         let cache = ImageCache(directory: cacheDirectory.appending(path: "main"), limitBytes: 10_000_000)
         let metadata = PhotoMetadata(
-            id: "cached", sourceKey: settings.sourceKey, takenLocal: nil, city: nil, state: nil, country: nil,
+            id: "cached", sourceKey: settings.sourceKey(apiKey: "test-key"), takenLocal: nil, city: nil, state: nil, country: nil,
             latitude: nil, longitude: nil, pixelWidth: 16, pixelHeight: 12, faces: [])
         _ = try await cache.store(encodedImage(width: 16, height: 12, type: .jpeg), metadata: metadata, fileExtension: "jpg")
         try await cache.persist()
@@ -507,6 +507,29 @@ final class SaverEngineTests {
         #expect(await eventually(timeout: .seconds(4)) { controller.lastShownID == "cached" })
         #expect(await eventually { engine.state == .offline })
         #expect(controller.overlayModel.message == nil)
+
+        engine.detach(screen: ScreenID(raw: 1))
+        await engine.waitUntilStopped()
+    }
+
+    /// After switching to another key (another account), the offline cache does not play the previous
+    /// account's photos.
+    @Test func offlineCacheDoesNotPlayAnotherAccountsPhotos() async throws {
+        server.fail("/api/server/version", code: .cannotConnectToHost)
+        let settings = SaverSettings(serverURL: server.baseURL, secondsPerPhoto: 5)
+        let cache = ImageCache(directory: cacheDirectory.appending(path: "main"), limitBytes: 10_000_000)
+        let metadata = PhotoMetadata(
+            id: "theirs", sourceKey: settings.sourceKey(apiKey: "previous-key"), takenLocal: nil, city: nil,
+            state: nil, country: nil, latitude: nil, longitude: nil, pixelWidth: 16, pixelHeight: 12, faces: [])
+        _ = try await cache.store(encodedImage(width: 16, height: 12, type: .jpeg), metadata: metadata, fileExtension: "jpg")
+        try await cache.persist()
+
+        let engine = makeEngine()
+        let controller = makeController()
+        engine.attach(screen: ScreenID(raw: 1), controller: controller, isPreview: false)
+
+        #expect(await eventually { controller.overlayModel.message == "Can't reach your Immich server. Retrying…" })
+        #expect(controller.lastShownID == nil)
 
         engine.detach(screen: ScreenID(raw: 1))
         await engine.waitUntilStopped()

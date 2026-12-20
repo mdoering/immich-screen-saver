@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import ImmichKit
 
@@ -76,9 +77,25 @@ public struct SaverSettings: Codable, Equatable, Sendable {
         serverURL.map { ServerEndpoint(primary: $0, fallback: fallbackURL) }
     }
 
-    /// Stable across launches; identical for the same set of albums and favorites flag.
-    public var sourceKey: String {
-        "albums=\(albumIDs.sorted().joined(separator: ","));fav=\(favoritesOnly ? 1 : 0)"
+    /// Identifies the photo source: the server (primary host and port), the account (a short, non-reversible
+    /// tag of the API key, never the key itself), the albums and the favorites flag. Stable across launches.
+    /// The cache plays offline only photos stored under the current key, and the history resets when it changes.
+    public func sourceKey(apiKey: String) -> String {
+        "server=\(serverTag);account=\(Self.accountTag(apiKey: apiKey));"
+            + "albums=\(albumIDs.sorted().joined(separator: ","));fav=\(favoritesOnly ? 1 : 0)"
+    }
+
+    /// The first 8 hex digits of the key's SHA-256.
+    public static func accountTag(apiKey: String) -> String {
+        SHA256.hash(data: Data(apiKey.utf8)).prefix(4).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// The primary address's host, lowercased, with its port (the scheme's default when none is given).
+    private var serverTag: String {
+        guard let serverURL, let host = serverURL.host()?.lowercased() else { return "" }
+        let scheme = serverURL.scheme?.lowercased()
+        let port = serverURL.port ?? (scheme == "https" ? 443 : scheme == "http" ? 80 : 0)
+        return "\(host):\(port)"
     }
 
     private static func clamp(_ seconds: Double) -> Double {

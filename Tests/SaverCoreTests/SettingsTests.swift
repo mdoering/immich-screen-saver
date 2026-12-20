@@ -56,15 +56,38 @@ private func freshDefaults() -> UserDefaults {
     }
 
     @Test func sourceKeyIgnoresAlbumOrderButNotContent() {
-        var a = SaverSettings(); a.albumIDs = ["b", "a"]
-        var b = SaverSettings(); b.albumIDs = ["a", "b"]
-        #expect(a.sourceKey == b.sourceKey)
+        let server = URL(string: "https://immich.example.test")
+        var a = SaverSettings(serverURL: server); a.albumIDs = ["b", "a"]
+        var b = SaverSettings(serverURL: server); b.albumIDs = ["a", "b"]
+        #expect(a.sourceKey(apiKey: "k") == b.sourceKey(apiKey: "k"))
         b.favoritesOnly = true
-        #expect(a.sourceKey != b.sourceKey)
-        var c = SaverSettings(); c.albumIDs = ["a"]
-        #expect(c.sourceKey != b.sourceKey)
-        #expect(SaverSettings().sourceKey == "albums=;fav=0")
-        #expect(a.sourceKey == "albums=a,b;fav=0")
+        #expect(a.sourceKey(apiKey: "k") != b.sourceKey(apiKey: "k"))
+        var c = SaverSettings(serverURL: server); c.albumIDs = ["a"]
+        #expect(c.sourceKey(apiKey: "k") != b.sourceKey(apiKey: "k"))
+        #expect(a.sourceKey(apiKey: "k").hasSuffix(";albums=a,b;fav=0"))
+    }
+
+    @Test func sourceKeyIdentifiesServerAndAccount() {
+        let settings = SaverSettings(serverURL: URL(string: "https://Immich.Example.test/photos"))
+        let key = settings.sourceKey(apiKey: "secret-key")
+        #expect(key == "server=immich.example.test:443;account=\(SaverSettings.accountTag(apiKey: "secret-key"));albums=;fav=0")
+        #expect(SaverSettings.accountTag(apiKey: "secret-key").count == 8)
+        #expect(!key.contains("secret-key"), "the key itself is never stored")
+        #expect(settings.sourceKey(apiKey: "secret-key") == key, "stable for the same inputs")
+
+        #expect(settings.sourceKey(apiKey: "other-key") != key, "another account")
+        let otherHost = SaverSettings(serverURL: URL(string: "https://other.example.test"))
+        #expect(otherHost.sourceKey(apiKey: "secret-key") != key, "another server")
+        let otherPort = SaverSettings(serverURL: URL(string: "https://immich.example.test:8443"))
+        #expect(otherPort.sourceKey(apiKey: "secret-key") != key, "another port")
+        #expect(otherPort.sourceKey(apiKey: "secret-key").hasPrefix("server=immich.example.test:8443;"))
+        let plain = SaverSettings(serverURL: URL(string: "http://immich.example.test"))
+        #expect(plain.sourceKey(apiKey: "secret-key").hasPrefix("server=immich.example.test:80;"))
+    }
+
+    @Test func accountTagIsTheStartOfTheKeysSHA256() {
+        // printf 'abc' | shasum -a 256 → ba7816bf8f01cfea…
+        #expect(SaverSettings.accountTag(apiKey: "abc") == "ba7816bf")
     }
 
     @Test func secondsPerPhotoIsClamped() throws {

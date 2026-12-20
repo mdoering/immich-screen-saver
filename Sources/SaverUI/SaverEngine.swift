@@ -274,7 +274,7 @@ public final class SaverEngine {
                 ? cacheDirectory.appending(path: "preview", directoryHint: .isDirectory) : mainCacheDirectory,
             cacheLimit: isPreview ? Self.previewCacheLimit : settings.cacheLimitBytes,
             historyURL: supportDirectory.appending(path: isPreview ? "history-preview.json" : "history.json"),
-            sourceKey: settings.sourceKey,
+            sourceKey: settings.sourceKey(apiKey: apiKey),
             prefetchPixelSize: isPreview ? nil : prefetchPixelSize(for: controller))
         let previous = stopping[isPreview]
         let parts = Task {

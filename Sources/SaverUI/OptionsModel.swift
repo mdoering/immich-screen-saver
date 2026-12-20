@@ -16,8 +16,9 @@ extension SaverEngine: CacheControlling {}
 
 /// The outcome of the Options sheet's connection test.
 public enum ConnectionResult: Equatable, Sendable {
-    /// The server answered, is new enough, and accepted the API key.
-    case ok(ServerVersion, albumCount: Int)
+    /// The server answered, is new enough, and the API key may pick and view photos. `albumCount` is nil when
+    /// the albums can't be listed, which only matters for selected albums; `note` then says why.
+    case ok(ServerVersion, albumCount: Int?, note: String? = nil)
     case failed(message: String)
 }
 
@@ -87,9 +88,10 @@ public final class OptionsModel {
         Self.parseURL(serverURLText) != nil && !trimmedKey.isEmpty
     }
 
-    /// Probes the server, then lists the albums, which needs the key: the version endpoint answers without one.
-    /// A result that an edit or a newer test has overtaken is returned but not recorded. After a success the
-    /// selection drops albums the server no longer has.
+    /// Checks what the saver needs: the server (version probe), then with the key the album list (`album.read`,
+    /// only a note when the whole library is shown), a random photo with the saver's own filter (`asset.read`)
+    /// and that photo's preview (`asset.view`). A result that an edit or a newer test has overtaken is returned
+    /// but not recorded. After a success the selection drops albums the server no longer has.
     @discardableResult
     public func testConnection() async -> ConnectionResult {
         testGeneration += 1
@@ -107,19 +109,47 @@ public final class OptionsModel {
         isTesting = true
         do {
             let version = try await client.connect()
-            let found = try await client.albums()
-            guard generation == testGeneration else { return .ok(version, albumCount: found.count) }
-            albums = found.sorted { $0.albumName.localizedStandardCompare($1.albumName) == .orderedAscending }
-            albumsLoaded = true
-            let known = Set(found.map(\.id))
-            settings.albumIDs.removeAll { !known.contains($0) }
-            return finish(.ok(version, albumCount: found.count), generation: generation)
+            var found: [Album]?
+            var note: String?
+            do {
+                found = try await client.albums()
+            } catch let ImmichError.forbidden(permission) where !useAlbums {
+                note = "Albums can't be listed: the API key is missing the \"\(permission ?? "album.read")\" permission."
+            }
+            try await Self.checkPhotoAccess(client)
+            let result = ConnectionResult.ok(version, albumCount: found?.count, note: note)
+            guard generation == testGeneration else { return result }
+            if let found {
+                albums = found.sorted { $0.albumName.localizedStandardCompare($1.albumName) == .orderedAscending }
+                albumsLoaded = true
+                let known = Set(found.map(\.id))
+                settings.albumIDs.removeAll { !known.contains($0) }
+            } else {
+                albums = []
+                albumsLoaded = false
+            }
+            return finish(result, generation: generation)
         } catch let error as ImmichError {
             return finish(.failed(message: Self.message(for: error)), generation: generation)
         } catch {
             return finish(
                 .failed(message: Self.message(for: .unreachable(underlying: error.localizedDescription))),
                 generation: generation)
+        }
+    }
+
+    /// Picks one random photo the way the saver does (`asset.read`) and loads its preview (`asset.view`). A
+    /// preview that is missing for that one photo (a 404, say) proves nothing about the key and is ignored.
+    private static func checkPhotoAccess(_ client: ImmichClient) async throws {
+        let photos = try await client.randomAssets(RandomSearchRequest(size: 1))
+        guard let photo = photos.first(where: { $0.type == .image }) else { return }
+        do {
+            _ = try await client.imageData(assetID: photo.id, variant: .preview)
+        } catch let error as ImmichError {
+            switch error {
+            case .http, .decoding: return
+            default: throw error
+            }
         }
     }
 
