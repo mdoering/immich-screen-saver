@@ -40,6 +40,8 @@ public struct ImageLoader: Sendable {
                 throw CancellationError()
             } catch {
                 lastError = error
+                // The server is gone, not this variant: one timeout is enough.
+                if let immichError = error as? ImmichError, case .unreachable = immichError { break }
             }
         }
         guard let downscaled else { throw lastError ?? Downscaler.Failure.undecodable }

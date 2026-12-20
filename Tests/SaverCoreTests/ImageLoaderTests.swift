@@ -151,6 +151,22 @@ private func loader(_ fetcher: FakeFetcher, dir: URL) -> (ImageLoader, ImageCach
         #expect(await cache.count == 0)
     }
 
+    @Test func unreachableStopsFallback() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fetcher = FakeFetcher(
+            fullsize: .failure(ImmichError.unreachable(underlying: "offline")),
+            original: .data(makeJPEG(width: 100, height: 100)),
+            preview: .data(makeJPEG(width: 100, height: 100)))
+        let (loader, cache) = loader(fetcher, dir: dir)
+
+        await #expect(throws: ImmichError.unreachable(underlying: "offline")) {
+            _ = try await loader.load(Asset(id: "x"), sourceKey: "K", maxPixelSize: 400, wantFaces: false)
+        }
+        #expect(fetcher.variants == [.fullsize], "one timeout, not one per variant")
+        #expect(await cache.count == 0)
+    }
+
     @Test func cancellationStopsFallback() async throws {
         let dir = makeTempDir()
         defer { try? FileManager.default.removeItem(at: dir) }

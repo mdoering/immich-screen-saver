@@ -12,9 +12,11 @@ public struct ScreenID: Hashable, Sendable {
 
 /// The queue every screen pulls its next photo from.
 ///
-/// It never repeats a photo until the history resets, never puts one photo on two screens at once
-/// (unless the pool is smaller than the number of screens), and plays photos from the cache while
-/// the source is unreachable, asking the source again at most once per `retryInterval`.
+/// It never repeats a photo until the history resets, and never puts one photo on two screens at once
+/// unless the pool is smaller than the number of screens. When nothing free is left, a screen shows its
+/// own photo again (with a new Ken Burns path) rather than another screen's. While the source is
+/// unreachable it plays photos from the cache at once; a single background task retries the source at
+/// most once per `retryInterval`.
 ///
 /// Calls for different screens interleave at every `await`: an asset is reserved for a screen before
 /// its download starts, so two screens never pick the same one.
@@ -45,7 +47,10 @@ public actor PhotoQueue {
     /// The source's pool size; `.none` until asked, refreshed after each history reset.
     private var cachedPoolSize: Int?? = .none
     private var lastSourceFailure: ContinuousClock.Instant?
+    /// The background reconnect attempt, if one is running.
+    private var retryTask: Task<Void, Never>?
     private var unsavedCount = 0
+    private var isShutDown = false
 
     /// True when the last source call failed.
     public private(set) var isOffline = false
@@ -65,31 +70,43 @@ public actor PhotoQueue {
     }
 
     /// The next unseen photo that is not on another screen, loaded and cached; from the cache when the
-    /// source fails. Nil only when neither the source nor the cache has anything, or when cancelled.
+    /// source fails. Nil only when neither the source nor the cache has anything, when cancelled, or
+    /// after `shutdown()`.
     public func next(for screen: ScreenID, maxPixelSize: Int, wantFaces: Bool) async -> PhotoItem? {
+        guard !isShutDown else { return nil }
         await adoption.value
-        var attempts = 0
-        while attempts < Self.maxLoadAttempts, !Task.isCancelled {
-            guard let asset = await reserveFromSource(for: screen) else { break }
-            do {
-                let item = try await loader.load(
-                    asset, sourceKey: sourceKey, maxPixelSize: maxPixelSize, wantFaces: wantFaces)
-                reserved.remove(asset.id)
-                if Task.isCancelled { return nil }
-                await handOut(item.metadata.id, to: screen)
-                return item
-            } catch {
-                reserved.remove(asset.id)
-                if Task.isCancelled || error is CancellationError { return nil }
-                if let immichError = error as? ImmichError, case .unreachable = immichError {
-                    // The network is gone, not the photo: keep it for later and play from the cache.
-                    noteSourceFailure()
-                    buffer.insert(asset, at: 0)
-                    break
+        guard !isShutDown else { return nil }
+        if isOffline {
+            startRetryIfDue()
+        } else {
+            var attempts = 0
+            loading: while attempts < Self.maxLoadAttempts, !Task.isCancelled, !isOffline {
+                switch await pickFromSource(for: screen) {
+                case .nothing:
+                    break loading
+                case .keepOwn(let id):
+                    if let item = await cache.item(id: id) { return await deliver(item, to: screen) }
+                    break loading
+                case .asset(let asset):
+                    do {
+                        let item = try await loader.load(
+                            asset, sourceKey: sourceKey, maxPixelSize: maxPixelSize, wantFaces: wantFaces)
+                        reserved.remove(asset.id)
+                        return await deliver(item, to: screen)
+                    } catch {
+                        reserved.remove(asset.id)
+                        if Task.isCancelled || error is CancellationError { return nil }
+                        if let immichError = error as? ImmichError, case .unreachable = immichError {
+                            // The network is gone, not the photo: keep it for later and play from the cache.
+                            noteSourceFailure()
+                            buffer.append(asset)
+                            break loading
+                        }
+                        // A broken photo: skip it for the rest of this history cycle.
+                        await history.record(asset.id)
+                        attempts += 1
+                    }
                 }
-                // A broken photo: skip it for the rest of this history cycle.
-                await history.record(asset.id)
-                attempts += 1
             }
         }
         if Task.isCancelled { return nil }
@@ -105,19 +122,33 @@ public actor PhotoQueue {
         Set(onScreen.values)
     }
 
+    /// Stops handing out photos, cancels the background retry and persists the history.
     public func shutdown() async {
+        isShutDown = true
+        retryTask?.cancel()
+        retryTask = nil
+        await adoption.value
         unsavedCount = 0
         try? await history.persist()
     }
 
     // MARK: Source
 
-    /// An asset from the source, reserved for `screen`; nil when the source is offline or has nothing.
-    private func reserveFromSource(for screen: ScreenID) async -> Asset? {
-        guard await sourceAvailable() else { return nil }
+    private enum Pick {
+        /// An asset reserved for the screen.
+        case asset(Asset)
+        /// Nothing free: show the screen's own photo again.
+        case keepOwn(String)
+        case nothing
+    }
+
+    /// What `screen` should show next from the source. Only called while online.
+    private func pickFromSource(for screen: ScreenID) async -> Pick {
         var onScreenOnly: [Asset] = []
         var fetches = 0
+        var exhausted = false
         while !Task.isCancelled {
+            // Scanned again after every batch: another screen may have buffered free assets meanwhile.
             while let index = buffer.firstIndex(where: { isFree($0.id) }) {
                 let asset = buffer.remove(at: index)
                 reserved.insert(asset.id)
@@ -125,8 +156,9 @@ public actor PhotoQueue {
                     reserved.remove(asset.id)
                     continue
                 }
-                return asset
+                return .asset(asset)
             }
+            if exhausted { break }
 
             guard fetches < Self.maxFetchesPerCall, let batch = await fetchBatch(), !batch.isEmpty else { break }
             fetches += 1
@@ -145,34 +177,50 @@ public actor PhotoQueue {
             var known = Set(buffer.map(\.id))
             buffer.append(contentsOf: free.filter { known.insert($0.id).inserted })
             onScreenOnly = unseen.filter { !isFree($0.id) }
-            // Unseen photos exist but all are on screens: the pool is smaller than the screen count.
-            if free.isEmpty, !unseen.isEmpty { break }
+            // Unseen photos exist but all are on screens: the pool is no bigger than the screen count.
+            if free.isEmpty, !unseen.isEmpty { exhausted = true }
         }
-        guard !Task.isCancelled, !isOffline else { return nil }
+        guard !Task.isCancelled, !isOffline else { return .nothing }
+        guard exhausted else { return .nothing }
+        if let own = onScreen[screen] { return .keepOwn(own) }
 
-        // Allow a photo that is on another screen rather than leave this one blank;
-        // this screen's own photo only as a last resort.
-        let candidates = onScreenOnly.filter { !reserved.contains($0.id) }
-        guard let pick = candidates.first(where: { $0.id != onScreen[screen] }) ?? candidates.first else {
-            return nil
-        }
+        // This screen has no photo yet and the pool is smaller than the screen count:
+        // share another screen's photo rather than stay blank.
+        guard let pick = onScreenOnly.first(where: { !reserved.contains($0.id) }) else { return .nothing }
         reserved.insert(pick.id)
-        return pick
+        return .asset(pick)
     }
 
-    /// True when online, or when a retry is due and `reconnect()` succeeds.
-    private func sourceAvailable() async -> Bool {
-        guard isOffline else { return true }
-        if let lastSourceFailure, clock.now - lastSourceFailure < retryInterval { return false }
-        lastSourceFailure = clock.now  // other screens wait for this attempt's outcome
-        do {
-            try await source.reconnect()
-            isOffline = false
-            return true
-        } catch {
-            if !(error is CancellationError) { noteSourceFailure() }
-            return false
+    /// Starts one background attempt to reach the source again, at most once per `retryInterval`.
+    /// On success the queue goes back online and the batch fills the buffer.
+    private func startRetryIfDue() {
+        guard retryTask == nil, !isShutDown else { return }
+        if let lastSourceFailure, clock.now - lastSourceFailure < retryInterval { return }
+        lastSourceFailure = clock.now
+        let source = self.source
+        let size = batchSize
+        retryTask = Task {
+            var batch: [Asset]?
+            do {
+                try await source.reconnect()
+                batch = try await source.randomBatch(size: size)
+            } catch {
+                batch = nil
+            }
+            self.finishRetry(with: batch)
         }
+    }
+
+    private func finishRetry(with batch: [Asset]?) {
+        retryTask = nil
+        guard !isShutDown else { return }
+        guard let batch else {
+            lastSourceFailure = clock.now
+            return
+        }
+        var known = Set(buffer.map(\.id))
+        buffer.append(contentsOf: batch.filter { known.insert($0.id).inserted })
+        isOffline = false
     }
 
     private func fetchBatch() async -> [Asset]? {
@@ -201,20 +249,28 @@ public actor PhotoQueue {
     // MARK: Cache
 
     /// A cached photo for this source: unseen and not on a screen if possible, then any not on a screen,
-    /// then any not being downloaded for another screen.
+    /// then this screen's own photo again, then any not being downloaded for another screen.
     private func fromCache(for screen: ScreenID) async -> PhotoItem? {
         let seen = await history.ids
-        for tier in 0..<3 {
-            for _ in 0..<3 {
-                let busy = busyIDs()
-                let excluding = tier == 0 ? seen.union(busy) : tier == 1 ? busy : reserved
-                guard let item = await cache.randomItem(sourceKey: sourceKey, excluding: excluding) else { break }
-                if Task.isCancelled { return nil }
-                // Another screen may have taken it while the cache was asked.
-                if tier < 2, busyIDs().contains(item.metadata.id) { continue }
-                await handOut(item.metadata.id, to: screen)
-                return item
-            }
+        if let item = await randomCached(excluding: { seen.union(self.busyIDs()) }) {
+            return await deliver(item, to: screen)
+        }
+        if let item = await randomCached(excluding: { self.busyIDs() }) {
+            return await deliver(item, to: screen)
+        }
+        if let own = onScreen[screen], let item = await cache.item(id: own) {
+            return await deliver(item, to: screen)
+        }
+        guard let item = await cache.randomItem(sourceKey: sourceKey, excluding: reserved) else { return nil }
+        return await deliver(item, to: screen)
+    }
+
+    /// A random cached photo outside `excluding()`, checked again after the await in case another
+    /// screen took it meanwhile.
+    private func randomCached(excluding: () -> Set<String>) async -> PhotoItem? {
+        for _ in 0..<3 {
+            guard let item = await cache.randomItem(sourceKey: sourceKey, excluding: excluding()) else { return nil }
+            if !excluding().contains(item.metadata.id) { return item }
         }
         return nil
     }
@@ -227,6 +283,13 @@ public actor PhotoQueue {
 
     private func isFree(_ id: String) -> Bool {
         !reserved.contains(id) && !onScreen.values.contains(id)
+    }
+
+    /// Hands `item` to `screen`, unless the call was cancelled or the queue shut down meanwhile.
+    private func deliver(_ item: PhotoItem, to screen: ScreenID) async -> PhotoItem? {
+        guard !Task.isCancelled, !isShutDown else { return nil }
+        await handOut(item.metadata.id, to: screen)
+        return item
     }
 
     private func handOut(_ id: String, to screen: ScreenID) async {

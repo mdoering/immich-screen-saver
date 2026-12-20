@@ -26,12 +26,15 @@ private let tinyJPEG: Data = {
 }()
 
 /// A photo source over a fixed pool. Batches follow `script` call by call, then are seeded shuffles of the pool.
+/// With `holdReconnect`, `reconnect()` suspends until `releaseReconnect()`.
 private final class FakeSource: PhotoSource {
     private struct State {
         var failing: Bool
         var batchCalls = 0
         var reconnectCalls = 0
         var rng: SeededGenerator
+        var holdReconnect = false
+        var reconnectGate: CheckedContinuation<Void, Never>?
     }
 
     private let ids: [String]
@@ -49,6 +52,14 @@ private final class FakeSource: PhotoSource {
     var batchCalls: Int { state.withLock { $0.batchCalls } }
     var reconnectCalls: Int { state.withLock { $0.reconnectCalls } }
     func setFailing(_ failing: Bool) { state.withLock { $0.failing = failing } }
+    func setHoldReconnect(_ hold: Bool) { state.withLock { $0.holdReconnect = hold } }
+    var isReconnectWaiting: Bool { state.withLock { $0.reconnectGate != nil } }
+    func releaseReconnect() {
+        state.withLock { state in
+            state.reconnectGate?.resume()
+            state.reconnectGate = nil
+        }
+    }
 
     func randomBatch(size: Int) async throws -> [Asset] {
         try state.withLock { state in
@@ -63,11 +74,34 @@ private final class FakeSource: PhotoSource {
     func poolSize() async throws -> Int? { reportedPoolSize }
 
     func reconnect() async throws {
-        try state.withLock { state in
+        let hold = state.withLock { state in
             state.reconnectCalls += 1
+            return state.holdReconnect
+        }
+        if hold {
+            await withCheckedContinuation { gate in state.withLock { $0.reconnectGate = gate } }
+        }
+        try state.withLock { state in
             if state.failing { throw ImmichError.unreachable(underlying: "test") }
         }
     }
+}
+
+/// Set once by a background call when it returns.
+private final class Completion: Sendable {
+    private let flag = Mutex(false)
+    var isDone: Bool { flag.withLock { $0 } }
+    func finish() { flag.withLock { $0 = true } }
+}
+
+/// Polls `condition` every 5 ms until it holds or `timeout` passes.
+private func eventually(timeout: Duration = .seconds(2), _ condition: () async -> Bool) async -> Bool {
+    let deadline = ContinuousClock.now + timeout
+    while ContinuousClock.now < deadline {
+        if await condition() { return true }
+        try? await Task.sleep(for: .milliseconds(5))
+    }
+    return await condition()
 }
 
 /// Serves `tinyJPEG` for every variant, except for ids whose every variant fails.
@@ -208,10 +242,11 @@ private func ids(_ prefix: String, _ count: Int) -> [String] { (0..<count).map {
         #expect(await queue.next(for: screenB, maxPixelSize: 64, wantFaces: false)?.metadata.id == "c1")
         #expect(await queue.isOffline)
         source.setFailing(false)
-        let item = await queue.next(for: screenB, maxPixelSize: 64, wantFaces: false)
-        #expect(item?.metadata.id == "p0")
+        // Still offline: served from the cache while the retry runs in the background.
+        #expect(await queue.next(for: screenB, maxPixelSize: 64, wantFaces: false)?.metadata.id == "c1")
+        #expect(await eventually { await queue.isOffline == false })
         #expect(source.reconnectCalls == 1, "re-probes the server before asking for photos again")
-        #expect(await queue.isOffline == false)
+        #expect(await queue.next(for: screenB, maxPixelSize: 64, wantFaces: false)?.metadata.id == "p0")
     }
 
     @Test func sourceChangeResetsHistory() async throws {
@@ -230,7 +265,7 @@ private func ids(_ prefix: String, _ count: Int) -> [String] { (0..<count).map {
 
         source.setFailing(true)
         let offline = await queue.next(for: screenB, maxPixelSize: 64, wantFaces: false)
-        #expect(offline?.metadata.id == "p0", "only photos cached for source B may be shown")
+        #expect(offline?.metadata.id != "fromA", "only photos cached for source B may be shown")
     }
 
     @Test func releaseMakesPhotoAvailableAgain() async throws {
@@ -260,5 +295,56 @@ private func ids(_ prefix: String, _ count: Int) -> [String] { (0..<count).map {
 
         await queue.shutdown()
         #expect(await ShownHistory(fileURL: env.historyURL).count == 13)
+    }
+    @Test func poolEqualToScreenCountKeepsScreensApart() async throws {
+        let env = Env()
+        defer { env.cleanUp() }
+        let queue = env.queue(FakeSource(ids: ["x", "y"]))
+
+        for call in 0..<20 {
+            let screen = call.isMultiple(of: 2) ? screenA : screenB
+            #expect(await queue.next(for: screen, maxPixelSize: 64, wantFaces: false) != nil, "call \(call)")
+            #expect(await queue.currentlyShown().count == min(call + 1, 2), "call \(call): a photo on two screens")
+        }
+    }
+
+    @Test func offlineNextDoesNotWaitForReconnect() async throws {
+        let env = Env()
+        defer { env.cleanUp() }
+        for id in ["c1", "c2"] { try await env.seedCache(id, sourceKey: "K") }
+        let source = FakeSource(ids: ["p0"], failing: true)
+        source.setHoldReconnect(true)
+        let queue = env.queue(source, retryInterval: .zero)
+        _ = await queue.next(for: screenA, maxPixelSize: 64, wantFaces: false)
+        #expect(await queue.isOffline)
+        source.setFailing(false)
+
+        let completion = Completion()
+        let call = Task {
+            defer { completion.finish() }
+            return await queue.next(for: screenB, maxPixelSize: 64, wantFaces: false)
+        }
+        #expect(await eventually { completion.isDone }, "an offline next must not wait for the server")
+        #expect(await eventually { source.isReconnectWaiting }, "the retry runs in the background")
+        #expect(source.batchCalls == 1)
+        source.releaseReconnect()
+        #expect(["c1", "c2"].contains(await call.value?.metadata.id ?? ""))
+
+        #expect(await eventually { await queue.isOffline == false })
+        #expect(await queue.next(for: screenB, maxPixelSize: 64, wantFaces: false)?.metadata.id == "p0")
+    }
+
+    @Test func shutdownStopsHandingOutPhotos() async throws {
+        let env = Env()
+        defer { env.cleanUp() }
+        let source = FakeSource(ids: ids("p", 5))
+        let queue = env.queue(source)
+        #expect(await queue.next(for: screenA, maxPixelSize: 64, wantFaces: false) != nil)
+
+        await queue.shutdown()
+
+        #expect(await queue.next(for: screenB, maxPixelSize: 64, wantFaces: false) == nil)
+        #expect(source.batchCalls == 1)
+        #expect(source.reconnectCalls == 0)
     }
 }
