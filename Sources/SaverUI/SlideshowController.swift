@@ -7,8 +7,59 @@ import SaverCore
 import SwiftUI
 import Synchronization
 
+/// What became of a photo handed to `SlideshowController.show`.
+public enum ShowResult: Equatable, Sendable {
+    /// On screen.
+    case shown
+    /// The image file could not be decoded; nothing changed on screen.
+    case undecodable
+    /// A `stop` (or, for `show(_:settings:)`, a newer show) overtook it; nothing changed on screen.
+    case discarded
+}
+
+/// A photo decoded and ready to go on screen, its mini map already requested. Made by
+/// `SlideshowController.prepare` while the previous photo is still showing, put on screen by `show(_:timing:)`.
+@MainActor
+public struct PreparedPhoto {
+    public let item: PhotoItem
+    let image: CGImage
+    let settings: SaverSettings
+    let map: PendingMap?
+    /// The controller's stop count when it was prepared: a stop since then makes it stale.
+    let epoch: Int
+
+    /// Whether the mini map has arrived (or there is none to wait for).
+    var isMapReady: Bool { map.map { $0.slot.result != nil } ?? true }
+}
+
+/// What `SlideshowController.prepare` produced.
+@MainActor
+public enum Preparation {
+    case ready(PreparedPhoto)
+    /// The image file could not be decoded.
+    case undecodable
+    /// A `stop` came in meanwhile.
+    case discarded
+}
+
+/// A mini map being made; `slot` holds the result once it is there, so `show` can use it without waiting.
+@MainActor
+struct PendingMap {
+    let task: Task<CGImage?, Never>
+    let slot: MapSlot
+}
+
+@MainActor
+final class MapSlot {
+    /// `.some` once the map provider has answered (possibly with nil).
+    var result: CGImage??
+}
+
 /// Renders one screen's slideshow into a layer: each photo gets its own image layer whose `contentsRect`
 /// pans and zooms (Ken Burns) on the GPU, fading in over the previous photo.
+///
+/// A photo is first prepared (decoded, its map requested, `prepare`) and then shown (`show(_:timing:)`), so the
+/// engine can prepare the next photo while the current one is on screen and change exactly on time.
 @MainActor
 public final class SlideshowController {
     public typealias MapProvider = @Sendable (PhotoMetadata, MapLevel) async -> CGImage?
@@ -48,9 +99,15 @@ public final class SlideshowController {
     }
     /// Attaches a map that missed the grace period to the photo already on screen. Exposed for tests.
     private(set) var lateMapTask: Task<Void, Never>?
+    /// Called right after a photo went on screen. For tests.
+    var didCommit: ((PhotoItem) -> Void)?
 
-    /// Bumped by every `show` and by `stop`; a decode that finishes under an older value is discarded.
+    /// Bumped by every show and by `stop`; a decode or late map that finishes under an older value is discarded.
     private var generation = 0
+    /// Bumped by `stop` only: a photo prepared before the last stop never goes on screen.
+    private var stopEpoch = 0
+    /// The map of the most recent prepared photo that has not gone on screen yet; `stop` cancels it.
+    private var preparedMapTask: Task<CGImage?, Never>?
     /// Image layers on screen, oldest first: at most the fading-out photo and the current one.
     private var imageLayers: [CALayer] = []
     private var mapTask: Task<CGImage?, Never>?
@@ -63,34 +120,85 @@ public final class SlideshowController {
         self.mapProvider = mapProvider
     }
 
-    /// Decodes the photo off the main actor and, unless a newer `show` or `stop` came in meanwhile, fades it in
-    /// over the current one and starts its Ken Burns move. Returns once the photo is on screen or discarded.
-    /// The mini map gets a short grace period; if it is not ready by then, it is added when it arrives.
-    public func show(_ item: PhotoItem, settings: SaverSettings) async {
+    /// Prepares the photo and, unless a newer show or `stop` came in meanwhile, fades it in over the current one
+    /// and starts its Ken Burns move. Returns once the photo is on screen or discarded.
+    @discardableResult
+    public func show(_ item: PhotoItem, settings: SaverSettings) async -> ShowResult {
+        generation += 1
+        let current = generation
+        switch await prepare(item, settings: settings) {
+        case .discarded:
+            return .discarded
+        case .undecodable:
+            return current == generation ? .undecodable : .discarded
+        case .ready(let prepared):
+            guard current == generation else {
+                prepared.map?.task.cancel()
+                return .discarded
+            }
+            return show(prepared)
+        }
+    }
+
+    /// Decodes the photo off the main actor and requests its mini map, giving the map a short grace period, so
+    /// that `show(_:timing:)` can put it on screen at once. Leaves the screen alone.
+    public func prepare(_ item: PhotoItem, settings: SaverSettings) async -> Preparation {
+        let epoch = stopEpoch
+        preparedMapTask?.cancel()
+        let map = requestMap(for: item.metadata, settings: settings)
+        preparedMapTask = map?.task
+
+        let image = await decoder(item.fileURL)
+        guard epoch == stopEpoch, let image else {
+            drop(map)
+            return epoch == stopEpoch ? .undecodable : .discarded
+        }
+        if let map, map.slot.result == nil {
+            _ = await Self.value(of: map.task, within: Self.mapGrace)
+            guard epoch == stopEpoch else {
+                drop(map)
+                return .discarded
+            }
+        }
+        return .ready(PreparedPhoto(item: item, image: image, settings: settings, map: map, epoch: epoch))
+    }
+
+    /// Cancels the map of a photo that will not be shown.
+    private func drop(_ map: PendingMap?) {
+        guard let map else { return }
+        map.task.cancel()
+        if preparedMapTask == map.task { preparedMapTask = nil }
+    }
+
+    /// Fades a prepared photo in over the current one and starts its Ken Burns move, timed by `timing` (by
+    /// default the photo's settings). A photo prepared before the last `stop` is discarded. The mini map
+    /// shows with the photo if it is ready, otherwise it is added when it arrives.
+    @discardableResult
+    public func show(_ prepared: PreparedPhoto, timing: SlideScheduler? = nil) -> ShowResult {
+        guard prepared.epoch == stopEpoch else {
+            prepared.map?.task.cancel()
+            return .discarded
+        }
         generation += 1
         let current = generation
         mapTask?.cancel()
+        mapTask = nil
         lateMapTask?.cancel()
         lateMapTask = nil
-        let pendingMap = requestMap(for: item.metadata, settings: settings)
-        mapTask = pendingMap
+        if let map = prepared.map, preparedMapTask == map.task { preparedMapTask = nil }
 
-        let image = await decoder(item.fileURL)
-        guard current == generation, let image else {
-            pendingMap?.cancel()
-            return
-        }
-        let early: CGImage?? = if let pendingMap { await Self.value(of: pendingMap, within: Self.mapGrace) } else { nil }
-        guard current == generation else { return }
-
-        commit(image, item: item, settings: settings)
-        let text = infoText(for: item.metadata, settings: settings)
+        let settings = prepared.settings
+        let scheduler =
+            timing ?? SlideScheduler(secondsPerPhoto: settings.secondsPerPhoto, crossfade: SaverSettings.crossfadeSeconds)
+        commit(prepared.image, item: prepared.item, scheduler: scheduler)
+        let text = infoText(for: prepared.item.metadata, settings: settings)
+        let early = prepared.map?.slot.result
         updateOverlay(text: text, map: early ?? nil)
+        didCommit?(prepared.item)
 
-        guard let pendingMap else { return }
-        if early != nil {
-            mapTask = nil
-        } else if text != nil {
+        guard let pendingMap = prepared.map?.task, early == nil else { return .shown }
+        if text != nil {
+            mapTask = pendingMap
             lateMapTask = Task { [weak self] in
                 let map = await pendingMap.value
                 guard !Task.isCancelled, let self, current == self.generation else { return }
@@ -99,8 +207,8 @@ public final class SlideshowController {
             }
         } else {
             pendingMap.cancel()
-            mapTask = nil
         }
+        return .shown
     }
 
     /// Shows a message over the slideshow; nil hides it.
@@ -112,8 +220,11 @@ public final class SlideshowController {
     /// Removes all layers, animations and the overlay. Decodes still in flight are discarded.
     public func stop() {
         generation += 1
+        stopEpoch += 1
         mapTask?.cancel()
         mapTask = nil
+        preparedMapTask?.cancel()
+        preparedMapTask = nil
         lateMapTask?.cancel()
         lateMapTask = nil
         CATransaction.begin()
@@ -133,9 +244,7 @@ public final class SlideshowController {
 
     // MARK: Layers
 
-    private func commit(_ image: CGImage, item: PhotoItem, settings: SaverSettings) {
-        let scheduler = SlideScheduler(
-            secondsPerPhoto: settings.secondsPerPhoto, crossfade: SaverSettings.crossfadeSeconds)
+    private func commit(_ image: CGImage, item: PhotoItem, scheduler: SlideScheduler) {
         // Plan for the shape actually on screen (the preview, a resized view); the pixel size is the fallback.
         let bounds = hostLayer.bounds.size
         let screen = bounds.width > 0 && bounds.height > 0 ? bounds : screenPixelSize
@@ -260,7 +369,7 @@ public final class SlideshowController {
         return formatter.text(for: metadata, home: settings.home)
     }
 
-    private func requestMap(for metadata: PhotoMetadata, settings: SaverSettings) -> Task<CGImage?, Never>? {
+    private func requestMap(for metadata: PhotoMetadata, settings: SaverSettings) -> PendingMap? {
         guard showsOverlay, settings.showInfoLine, settings.showMiniMap, let mapProvider,
             let latitude = metadata.latitude, let longitude = metadata.longitude
         else { return nil }
@@ -269,7 +378,13 @@ public final class SlideshowController {
                 fromLatitude: $0.latitude, longitude: $0.longitude, toLatitude: latitude, longitude: longitude)
         }
         let level = MapLevel.forDistance(meters: meters)
-        return Task { await mapProvider(metadata, level) }
+        let slot = MapSlot()
+        let task = Task {
+            let map = await mapProvider(metadata, level)
+            slot.result = .some(map)
+            return map
+        }
+        return PendingMap(task: task, slot: slot)
     }
 
     /// Called right after the new photo starts fading in, so the line changes with the photo.

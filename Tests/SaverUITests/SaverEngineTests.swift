@@ -147,7 +147,8 @@ final class SaverEngineTests {
     }
 
     @Test func detachReleasesScreenAndStopsWhenLastDetaches() async throws {
-        serveLibrary()
+        // Enough photos that reserving the next ones does not exhaust the pool and reset the history.
+        serveLargeLibrary()
         let engine = makeEngine()
         let left = makeController()
         let right = makeController()
@@ -300,6 +301,137 @@ final class SaverEngineTests {
         })
         #expect(await parts.history.ids.isSubset(of: shown.ids))
         #expect(await eventually { engine.state == .running })
+
+        engine.detach(screen: ScreenID(raw: 1))
+        await engine.waitUntilStopped()
+    }
+
+    /// Commit times, in order, as the controller reports them.
+    private final class Commits {
+        var times: [ContinuousClock.Instant] = []
+        var ids: [String] = []
+        var gaps: [Duration] { zip(times.dropFirst(), times).map { $0 - $1 } }
+    }
+
+    /// The next photo is fetched and decoded while the current one shows, so a slow decode does not stretch
+    /// the interval.
+    @Test func nextPhotoIsPreparedAheadSoChangesKeepTheirSchedule() async throws {
+        serveLargeLibrary()
+        let engine = makeEngine()
+        engine.photoIntervalOverride = 0.6
+        let controller = makeController()
+        controller.decoder = { url in
+            try? await Task.sleep(for: .milliseconds(400))
+            return await SlideshowController.decodeImage(at: url)
+        }
+        let commits = Commits()
+        controller.didCommit = { item in
+            commits.times.append(.now)
+            commits.ids.append(item.metadata.id)
+        }
+        engine.attach(screen: ScreenID(raw: 1), controller: controller, isPreview: false)
+
+        #expect(await eventually(timeout: .seconds(6)) { commits.times.count >= 4 })
+        engine.detach(screen: ScreenID(raw: 1))
+        await engine.waitUntilStopped()
+
+        // Without look-ahead each gap would be the interval plus the decode, 1 s or more.
+        for gap in commits.gaps {
+            #expect(gap >= .milliseconds(550) && gap < .milliseconds(850), "gap \(gap)")
+        }
+        #expect(Set(commits.ids).count == commits.ids.count)
+    }
+
+    /// A next photo that comes late finds the previous one still moving: its Ken Burns move lasts past the delay
+    /// and the fade.
+    @Test func lateNextPhotoLetsThePreviousOneKeepMoving() async throws {
+        serveLargeLibrary()
+        let engine = makeEngine()
+        engine.photoIntervalOverride = 0.5
+        let layer = CALayer()
+        layer.frame = CGRect(x: 0, y: 0, width: 160, height: 100)
+        let controller = SlideshowController(
+            hostLayer: layer, screenPixelSize: CGSize(width: 320, height: 200), showsOverlay: false)
+        let decodes = Mutex(0)
+        controller.decoder = { url in
+            let count = decodes.withLock { count in
+                count += 1
+                return count
+            }
+            // The second photo is ready a second after it is due.
+            if count == 2 { try? await Task.sleep(for: .milliseconds(1500)) }
+            return await SlideshowController.decodeImage(at: url)
+        }
+        let commits = Commits()
+        var previousMove: Double?
+        controller.didCommit = { _ in
+            commits.times.append(.now)
+            if commits.times.count == 2 {
+                previousMove = layer.sublayers?.first?.animation(forKey: SlideshowController.kenBurnsKey)?.duration
+            }
+        }
+        engine.attach(screen: ScreenID(raw: 1), controller: controller, isPreview: false)
+
+        #expect(await eventually(timeout: .seconds(6)) { commits.times.count >= 2 })
+        engine.detach(screen: ScreenID(raw: 1))
+        await engine.waitUntilStopped()
+
+        let gap = try #require(commits.gaps.first)
+        #expect(gap > .milliseconds(1400), "the second photo was late")
+        let move = try #require(previousMove)
+        #expect(.seconds(move) >= gap + .seconds(SaverSettings.crossfadeSeconds))
+    }
+
+    /// The prepared next photo is reserved for its screen but recorded only once shown; a detach drops it.
+    @Test func detachDropsThePreparedPhotoUnrecorded() async throws {
+        serveLargeLibrary()
+        let engine = makeEngine()
+        engine.photoIntervalOverride = 30
+        let controller = makeController()
+        engine.attach(screen: ScreenID(raw: 1), controller: controller, isPreview: false)
+        #expect(await eventually(timeout: .seconds(4)) { controller.lastShownID != nil })
+        let parts = try #require(await engine.parts(isPreview: false))
+        #expect(await eventually { await parts.queue.currentlyUpcoming().count == 1 })
+        let shownID = try #require(controller.lastShownID)
+        let upcoming = try #require(await parts.queue.currentlyUpcoming().first)
+        #expect(await parts.queue.currentlyShown() == [shownID])
+
+        engine.detach(screen: ScreenID(raw: 1))
+        await engine.waitUntilStopped()
+
+        #expect(await parts.queue.currentlyUpcoming().isEmpty)
+        #expect(await parts.queue.currentlyShown().isEmpty)
+        let history = try JSONSerialization.jsonObject(
+            with: Data(contentsOf: supportDirectory.appending(path: "history.json"))) as? [String: Any]
+        let ids = try #require(history?["ids"] as? [String])
+        #expect(ids == [shownID])
+        #expect(!ids.contains(upcoming))
+    }
+
+    /// A photo that fails to decode is dropped and the next one tried soon, not after a whole interval.
+    @Test func undecodablePhotoIsReplacedQuickly() async throws {
+        serveLargeLibrary()
+        let engine = makeEngine()
+        engine.photoIntervalOverride = 30
+        let controller = makeController()
+        let failed = Mutex<String?>(nil)
+        controller.decoder = { url in
+            let id = url.deletingPathExtension().lastPathComponent
+            let fails = failed.withLock { failed in
+                guard failed == nil else { return false }
+                failed = id
+                return true
+            }
+            return fails ? nil : await SlideshowController.decodeImage(at: url)
+        }
+        engine.attach(screen: ScreenID(raw: 1), controller: controller, isPreview: false)
+
+        #expect(await eventually(timeout: .seconds(1.5)) { controller.lastShownID != nil })
+        let parts = try #require(await engine.parts(isPreview: false))
+        let failedID = try #require(failed.withLock { $0 })
+        #expect(controller.lastShownID != failedID)
+        #expect(await !parts.history.contains(failedID))
+        #expect(await !parts.queue.currentlyUpcoming().contains(failedID))
 
         engine.detach(screen: ScreenID(raw: 1))
         await engine.waitUntilStopped()

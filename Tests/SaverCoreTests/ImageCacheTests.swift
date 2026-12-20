@@ -287,4 +287,42 @@ private func blob(_ size: Int) -> Data { Data(repeating: 7, count: size) }
         #expect(await cache.usageBytes == once)
         #expect(await cache.count == 1)
     }
+
+    /// The prefetcher and a screen can load the same photo at once; the second store must not leave a moment
+    /// in which the image a screen is about to decode is missing.
+    @Test func restoringSamePhotoNeverRemovesItsImageFile() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = ImageCache(directory: dir, limitBytes: 100_000_000)
+        let item = try await cache.store(blob(200_000), metadata: metadata("a"), fileExtension: "jpg")
+        let path = item.fileURL.path
+
+        let watcher = Task.detached {
+            var missing = 0
+            while !Task.isCancelled {
+                if !FileManager.default.fileExists(atPath: path) { missing += 1 }
+            }
+            return missing
+        }
+        for _ in 0..<200 {
+            _ = try await cache.store(blob(200_000), metadata: metadata("a"), fileExtension: "jpg")
+        }
+        watcher.cancel()
+        #expect(await watcher.value == 0)
+        #expect(await cache.count == 1)
+    }
+
+    @Test func restoringWithAnotherFormatDropsTheOldImageAndAttachments() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = ImageCache(directory: dir, limitBytes: 1_000_000)
+        let old = try await cache.store(blob(100), metadata: metadata("a"), fileExtension: "jpg")
+        let map = try await cache.attach(assetID: "a", file: "map.png", data: blob(10))
+        let new = try await cache.store(blob(100), metadata: metadata("a"), fileExtension: "heic")
+
+        #expect(!FileManager.default.fileExists(atPath: old.fileURL.path))
+        #expect(!FileManager.default.fileExists(atPath: map.path))
+        #expect(FileManager.default.fileExists(atPath: new.fileURL.path))
+        #expect(await cache.usageBytes == Int64(100 + (try Data(contentsOf: dir.appending(path: "photos/a.json")).count)))
+    }
 }

@@ -96,6 +96,8 @@ public final class SaverEngine {
     var retryDelay: Duration = .seconds(5)
     /// Replaces `secondsPerPhoto` between photos, which settings clamp to at least 5 s. For tests.
     var photoIntervalOverride: Double?
+    /// Wait before trying another photo after one failed to decode.
+    var decodeRetryDelay: Duration = .milliseconds(500)
 
     /// Keyed by `isPreview`.
     private var pipelines: [Bool: Pipeline] = [:]
@@ -385,6 +387,10 @@ public final class SaverEngine {
 
     /// Shows photos on one screen until cancelled. It does not wait for the connect check, so a cached photo
     /// can show at once; when that check fails, `apply` cancels the loop and shows the message.
+    ///
+    /// Look-ahead: right after a photo goes on screen the loop asks the queue for the next one (reserved for
+    /// this screen, recorded as shown only once it is on screen) and decodes it, then waits for its slot. So the
+    /// change happens on time, at the scheduled moment or as soon as a late photo is ready.
     private func run(screen: ScreenID, controller: SlideshowController, pipeline: Pipeline) async {
         guard let partsTask = pipeline.parts else {
             controller.showMessage(Self.notConfiguredMessage)
@@ -394,19 +400,18 @@ public final class SaverEngine {
             secondsPerPhoto: photoIntervalOverride ?? pipeline.settings.secondsPerPhoto,
             crossfade: SaverSettings.crossfadeSeconds, initialOffsetRange: initialOffsetRange)
         let parts = await partsTask.value
+        let queue = parts.queue
         let maxPixelSize = Self.zoomedPixelSize(
             longEdge: max(controller.screenPixelSize.width, controller.screenPixelSize.height))
-        var isFirstPhoto = true
-        var holdsPhoto = false
+        /// When the photo on screen may give way to the next; nil until the first photo is up.
+        var due: ContinuousClock.Instant?
 
         while !Task.isCancelled {
             if let failure = pipeline.connectFailure {
                 controller.showMessage(Self.message(for: failure))
                 return
             }
-            if holdsPhoto { await parts.queue.release(screen: screen) }
-            let outcome = await parts.queue.nextPhoto(for: screen, maxPixelSize: maxPixelSize, wantFaces: true)
-            if case .photo = outcome { holdsPhoto = true } else { holdsPhoto = false }
+            let outcome = await queue.reserveNextPhoto(for: screen, maxPixelSize: maxPixelSize, wantFaces: true)
             guard !Task.isCancelled, pipeline.connectFailure == nil else { continue }
 
             let item: PhotoItem
@@ -426,23 +431,46 @@ public final class SaverEngine {
                 if pipeline.state != .connecting { pipeline.state = offline ? .offline : .running }
                 item = photo
             }
-            if isFirstPhoto {
-                // The random offset starts once a photo is ready, so screens stay out of step after a slow start.
-                isFirstPhoto = false
-                var rng = SystemRandomNumberGenerator()
-                guard await Self.sleep(for: .seconds(scheduler.firstShowDelay(rng: &rng))),
-                    pipeline.connectFailure == nil
-                else { continue }
+
+            let prepared: PreparedPhoto
+            switch await controller.prepare(item, settings: pipeline.settings) {
+            case .ready(let ready):
+                prepared = ready
+            case .undecodable, .discarded:
+                // A broken file: drop it and try another soon rather than wait a whole interval.
+                await queue.releaseUpcoming(item.metadata.id, on: screen)
+                guard await Self.sleep(for: decodeRetryDelay) else { return }
+                continue
             }
+
+            if let due {
+                guard await Self.sleep(until: due) else { return }
+            } else {
+                // The random offset starts once a photo is ready, so screens stay out of step after a slow start.
+                var rng = SystemRandomNumberGenerator()
+                guard await Self.sleep(for: .seconds(scheduler.firstShowDelay(rng: &rng))) else { return }
+            }
+            guard !Task.isCancelled, pipeline.connectFailure == nil else { continue }
+
             controller.showMessage(nil)
-            await controller.show(item, settings: pipeline.settings)
-            guard await Self.sleep(for: .seconds(scheduler.nextShowDelay())) else { return }
+            if controller.show(prepared, timing: scheduler) == .shown {
+                await queue.markShown(item.metadata.id, on: screen)
+                due = .now + .seconds(scheduler.nextShowDelay())
+            } else {
+                await queue.releaseUpcoming(item.metadata.id, on: screen)
+            }
         }
     }
 
     /// False when cancelled.
     private static func sleep(for duration: Duration) async -> Bool {
         try? await Task.sleep(for: duration)
+        return !Task.isCancelled
+    }
+
+    /// False when cancelled.
+    private static func sleep(until deadline: ContinuousClock.Instant) async -> Bool {
+        try? await Task.sleep(until: deadline, clock: .continuous)
         return !Task.isCancelled
     }
 

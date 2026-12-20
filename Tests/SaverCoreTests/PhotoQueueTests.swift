@@ -338,6 +338,81 @@ private func ids(_ prefix: String, _ count: Int) -> [String] { (0..<count).map {
         #expect(await queue.next(for: screenB, maxPixelSize: 64, wantFaces: false)?.metadata.id == "p0")
     }
 
+    @Test func reservedPhotoIsHeldForItsScreenAndRecordedOnlyWhenShown() async throws {
+        let env = Env()
+        defer { env.cleanUp() }
+        let queue = env.queue(FakeSource(ids: ["x", "y", "z"], script: [["x", "y", "z"]]))
+
+        #expect(await queue.next(for: screenA, maxPixelSize: 64, wantFaces: false)?.metadata.id == "x")
+        guard case .photo(let upcoming, _) = await queue.reserveNextPhoto(for: screenA, maxPixelSize: 64, wantFaces: false)
+        else {
+            Issue.record("expected a reserved photo")
+            return
+        }
+        #expect(upcoming.metadata.id == "y")
+        #expect(await queue.currentlyShown() == ["x"], "the photo on screen stays on screen while the next waits")
+        #expect(await queue.currentlyUpcoming() == ["y"])
+        #expect(await env.history.ids == ["x"], "a reserved photo is not shown yet")
+
+        // Neither the photo on screen nor the upcoming one goes to another screen.
+        #expect(await queue.next(for: screenB, maxPixelSize: 64, wantFaces: false)?.metadata.id == "z")
+
+        await queue.markShown("y", on: screenA)
+        #expect(await queue.currentlyShown() == ["y", "z"])
+        #expect(await queue.currentlyUpcoming().isEmpty)
+        #expect(await env.history.ids == ["x", "y", "z"])
+    }
+
+    @Test func releaseFreesTheUpcomingPhotoUnrecorded() async throws {
+        let env = Env()
+        defer { env.cleanUp() }
+        let queue = env.queue(FakeSource(ids: ["x", "y"], script: [["x", "y"]]))
+
+        #expect(await queue.next(for: screenA, maxPixelSize: 64, wantFaces: false)?.metadata.id == "x")
+        _ = await queue.reserveNextPhoto(for: screenA, maxPixelSize: 64, wantFaces: false)
+        #expect(await queue.currentlyUpcoming() == ["y"])
+
+        await queue.release(screen: screenA)
+        #expect(await queue.currentlyShown().isEmpty)
+        #expect(await queue.currentlyUpcoming().isEmpty)
+        #expect(await !env.history.contains("y"), "a photo that never went on screen is not recorded")
+    }
+
+    @Test func releaseUpcomingDropsOneReservation() async throws {
+        let env = Env()
+        defer { env.cleanUp() }
+        let queue = env.queue(FakeSource(ids: ["x", "y"], script: [["x", "y"]]))
+
+        #expect(await queue.next(for: screenA, maxPixelSize: 64, wantFaces: false)?.metadata.id == "x")
+        _ = await queue.reserveNextPhoto(for: screenA, maxPixelSize: 64, wantFaces: false)
+        await queue.releaseUpcoming("y", on: screenA)
+        #expect(await queue.currentlyUpcoming().isEmpty)
+        #expect(await queue.currentlyShown() == ["x"])
+        #expect(await !env.history.contains("y"))
+    }
+
+    @Test func reserveCachedPhotoTakesAFreeCachedPhotoWithoutAskingTheSource() async throws {
+        let env = Env()
+        defer { env.cleanUp() }
+        for id in ["c1", "c2"] { try await env.seedCache(id, sourceKey: "K") }
+        try await env.seedCache("elsewhere", sourceKey: "other")
+        let source = FakeSource(ids: ids("p", 5))
+        let queue = env.queue(source)
+
+        guard case .photo(let first, _) = await queue.reserveCachedPhoto(for: screenA) else {
+            Issue.record("expected a cached photo")
+            return
+        }
+        guard case .photo(let second, _) = await queue.reserveCachedPhoto(for: screenB) else {
+            Issue.record("expected a second cached photo")
+            return
+        }
+        #expect(Set([first.metadata.id, second.metadata.id]) == ["c1", "c2"], "never another screen's photo")
+        #expect(await queue.reserveCachedPhoto(for: screenC) == .nothing(offline: false))
+        #expect(source.batchCalls == 0)
+        #expect(await env.history.count == 0)
+    }
+
     @Test func shutdownStopsHandingOutPhotos() async throws {
         let env = Env()
         defer { env.cleanUp() }

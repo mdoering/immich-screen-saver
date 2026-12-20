@@ -69,10 +69,20 @@ public actor ImageCache {
         let metadataData = try JSONEncoder().encode(metadata)
         try FileManager.default.createDirectory(at: photosDirectory, withIntermediateDirectories: true)
 
-        if entries[id] != nil { remove(id) }
+        // Replacing a photo (the prefetcher and a screen loaded it at once) writes over the old files atomically
+        // rather than deleting them first, so a screen decoding the image never finds it missing.
+        let previous = entries.removeValue(forKey: id)
+        if let previous { total -= previous.size }
         let imageURL = photosDirectory.appending(path: "\(id).\(fileExtension)")
         try data.write(to: imageURL, options: .atomic)
         try metadataData.write(to: photosDirectory.appending(path: "\(id).json"), options: .atomic)
+        if let previous {
+            var stale = previous.attachments.map { photosDirectory.appending(path: "\(id).\($0)") }
+            if previous.fileExtension != fileExtension {
+                stale.append(photosDirectory.appending(path: "\(id).\(previous.fileExtension)"))
+            }
+            for url in stale { try? FileManager.default.removeItem(at: url) }
+        }
 
         entries[id] = Entry(
             sourceKey: metadata.sourceKey, lastUsed: nextStamp(),

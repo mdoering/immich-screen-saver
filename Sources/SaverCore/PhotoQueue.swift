@@ -18,6 +18,10 @@ public struct ScreenID: Hashable, Sendable {
 /// unreachable it plays photos from the cache at once; a single background task retries the source at
 /// most once per `retryInterval`.
 ///
+/// Each screen holds up to two kinds of photo: the one on screen and the ones reserved for it as upcoming
+/// (`reserveNextPhoto`, so the next photo can load while the current one shows). Neither kind goes to another
+/// screen. A reserved photo counts as shown only once `markShown` says it went on screen; `release` frees both.
+///
 /// Calls for different screens interleave at every `await`: an asset is reserved for a screen before
 /// its download starts, so two screens never pick the same one.
 public actor PhotoQueue {
@@ -41,6 +45,8 @@ public actor PhotoQueue {
     /// Fetched, not yet shown assets.
     private var buffer: [Asset] = []
     private var onScreen: [ScreenID: String] = [:]
+    /// Photos handed to a screen that are not on screen yet.
+    private var upcoming: [ScreenID: Set<String>] = [:]
     /// Assets being downloaded for a screen.
     private var reserved: Set<String> = []
     private var consecutiveFullySeenBatches = 0
@@ -62,8 +68,8 @@ public actor PhotoQueue {
 
     /// What one `nextPhoto` call produced.
     public enum Outcome: Sendable, Equatable {
-        /// A photo, now on `screen`'s account and recorded as shown. `offline` tells whether it came from the
-        /// cache because the source is out of reach.
+        /// A photo, now on `screen`'s account: recorded as shown by `nextPhoto`, reserved as upcoming by
+        /// `reserveNextPhoto`. `offline` tells whether it came from the cache because the source is out of reach.
         case photo(PhotoItem, offline: Bool)
         /// Nothing to show: neither source nor cache had a photo, or the call was cancelled or shut down.
         case nothing(offline: Bool)
@@ -96,9 +102,18 @@ public actor PhotoQueue {
     }
 
     /// The next unseen photo that is not on another screen, loaded and cached; from the cache when the source
-    /// is out of reach. When the server refuses the call for a reason only the user can fix, nothing is handed
-    /// out (not even a cached photo) and nothing is recorded.
+    /// is out of reach. It goes on `screen`'s account as the photo on screen and is recorded as shown. When the
+    /// server refuses the call for a reason only the user can fix, nothing is handed out (not even a cached
+    /// photo) and nothing is recorded.
     public func nextPhoto(for screen: ScreenID, maxPixelSize: Int, wantFaces: Bool) async -> Outcome {
+        let outcome = await reserveNextPhoto(for: screen, maxPixelSize: maxPixelSize, wantFaces: wantFaces)
+        if case .photo(let item, _) = outcome { await markShown(item.metadata.id, on: screen) }
+        return outcome
+    }
+
+    /// Like `nextPhoto`, but the photo is only reserved for `screen` as upcoming: no other screen gets it, the
+    /// screen's photo on screen stays where it is, and nothing is recorded until `markShown`.
+    public func reserveNextPhoto(for screen: ScreenID, maxPixelSize: Int, wantFaces: Bool) async -> Outcome {
         lastSourceError = nil
         guard !isShutDown else { return .nothing(offline: isOffline) }
         await adoption.value
@@ -115,14 +130,14 @@ public actor PhotoQueue {
                     lastSourceError = error
                     return .needsUser(error)
                 case .keepOwn(let id):
-                    if let item = await cache.item(id: id) { return await deliver(item, to: screen) }
+                    if let item = await cache.item(id: id) { return deliver(item, to: screen) }
                     break loading
                 case .asset(let asset):
                     do {
                         let item = try await loader.load(
                             asset, sourceKey: sourceKey, maxPixelSize: maxPixelSize, wantFaces: wantFaces)
                         reserved.remove(asset.id)
-                        return await deliver(item, to: screen)
+                        return deliver(item, to: screen)
                     } catch {
                         reserved.remove(asset.id)
                         if Task.isCancelled || error is CancellationError { return .nothing(offline: isOffline) }
@@ -150,13 +165,54 @@ public actor PhotoQueue {
         return await fromCache(for: screen)
     }
 
-    /// Frees the photo `screen` was showing.
+    /// A cached photo for this source that no screen holds, unseen if possible, reserved for `screen` as
+    /// upcoming without asking the source. For a quick first photo while the source is slow to answer.
+    public func reserveCachedPhoto(for screen: ScreenID) async -> Outcome {
+        guard !isShutDown else { return .nothing(offline: isOffline) }
+        await adoption.value
+        guard !isShutDown, !Task.isCancelled else { return .nothing(offline: isOffline) }
+        let seen = await history.ids
+        if let item = await randomCached(excluding: { seen.union(self.busyIDs()) }) {
+            return deliver(item, to: screen)
+        }
+        if let item = await randomCached(excluding: { self.busyIDs() }) {
+            return deliver(item, to: screen)
+        }
+        return .nothing(offline: isOffline)
+    }
+
+    /// Records that `screen` now shows `id`, a photo reserved for it: it becomes the screen's photo on screen
+    /// (freeing the previous one) and counts as shown.
+    public func markShown(_ id: String, on screen: ScreenID) async {
+        guard !isShutDown else { return }
+        dropUpcoming(id, on: screen)
+        onScreen[screen] = id
+        await history.record(id)
+        unsavedCount += 1
+        if unsavedCount >= Self.persistEvery {
+            unsavedCount = 0
+            try? await history.persist()
+        }
+    }
+
+    /// Frees a photo reserved for `screen` that will not go on screen (it failed to decode, say).
+    public func releaseUpcoming(_ id: String, on screen: ScreenID) {
+        dropUpcoming(id, on: screen)
+    }
+
+    /// Frees the photo `screen` was showing and every photo reserved for it.
     public func release(screen: ScreenID) {
         onScreen[screen] = nil
+        upcoming[screen] = nil
     }
 
     public func currentlyShown() -> Set<String> {
         Set(onScreen.values)
+    }
+
+    /// Photos reserved for a screen and not on screen yet.
+    public func currentlyUpcoming() -> Set<String> {
+        upcoming.values.reduce(into: Set<String>()) { $0.formUnion($1) }
     }
 
     /// Stops handing out photos, cancels the background retry and persists the history.
@@ -315,18 +371,18 @@ public actor PhotoQueue {
     private func fromCache(for screen: ScreenID) async -> Outcome {
         let seen = await history.ids
         if let item = await randomCached(excluding: { seen.union(self.busyIDs()) }) {
-            return await deliver(item, to: screen)
+            return deliver(item, to: screen)
         }
         if let item = await randomCached(excluding: { self.busyIDs() }) {
-            return await deliver(item, to: screen)
+            return deliver(item, to: screen)
         }
         if let own = onScreen[screen], let item = await cache.item(id: own) {
-            return await deliver(item, to: screen)
+            return deliver(item, to: screen)
         }
         guard let item = await cache.randomItem(sourceKey: sourceKey, excluding: reserved) else {
             return .nothing(offline: isOffline)
         }
-        return await deliver(item, to: screen)
+        return deliver(item, to: screen)
     }
 
     /// A random cached photo outside `excluding()`, checked again after the await in case another
@@ -342,28 +398,22 @@ public actor PhotoQueue {
     // MARK: Bookkeeping
 
     private func busyIDs() -> Set<String> {
-        reserved.union(onScreen.values)
+        reserved.union(onScreen.values).union(currentlyUpcoming())
     }
 
     private func isFree(_ id: String) -> Bool {
-        !reserved.contains(id) && !onScreen.values.contains(id)
+        !reserved.contains(id) && !onScreen.values.contains(id) && !upcoming.values.contains { $0.contains(id) }
     }
 
-    /// Hands `item` to `screen` and records it as shown, unless the call was cancelled or the queue shut down
-    /// meanwhile.
-    private func deliver(_ item: PhotoItem, to screen: ScreenID) async -> Outcome {
+    /// Reserves `item` for `screen` as upcoming, unless the call was cancelled or the queue shut down meanwhile.
+    private func deliver(_ item: PhotoItem, to screen: ScreenID) -> Outcome {
         guard !Task.isCancelled, !isShutDown else { return .nothing(offline: isOffline) }
-        await handOut(item.metadata.id, to: screen)
+        upcoming[screen, default: []].insert(item.metadata.id)
         return .photo(item, offline: isOffline)
     }
 
-    private func handOut(_ id: String, to screen: ScreenID) async {
-        onScreen[screen] = id
-        await history.record(id)
-        unsavedCount += 1
-        if unsavedCount >= Self.persistEvery {
-            unsavedCount = 0
-            try? await history.persist()
-        }
+    private func dropUpcoming(_ id: String, on screen: ScreenID) {
+        upcoming[screen]?.remove(id)
+        if upcoming[screen]?.isEmpty == true { upcoming[screen] = nil }
     }
 }

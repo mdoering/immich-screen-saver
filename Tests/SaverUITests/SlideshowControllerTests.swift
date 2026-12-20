@@ -45,6 +45,17 @@ private func solidImage(width: Int = 4, height: Int = 4) -> CGImage? {
     return ctx?.makeImage()
 }
 
+/// Polls `condition` every 10 ms until it holds or `timeout` passes.
+@MainActor
+private func eventually(timeout: Duration = .seconds(2), _ condition: () async -> Bool) async -> Bool {
+    let deadline = ContinuousClock.now + timeout
+    while ContinuousClock.now < deadline {
+        if await condition() { return true }
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    return await condition()
+}
+
 @MainActor
 final class SlideshowControllerTests {
     private let directory: URL
@@ -134,7 +145,8 @@ final class SlideshowControllerTests {
         let animation = try #require(
             layer.animation(forKey: SlideshowController.kenBurnsKey) as? CABasicAnimation)
         #expect(animation.keyPath == "contentsRect")
-        #expect(animation.duration == 21.5)
+        // 20 s on screen, the 1.5 s fade, and headroom for a late successor.
+        #expect(animation.duration == 20 + 1.5 + SlideScheduler.lateHeadroom)
         #expect(animation.fillMode == .forwards)
         #expect(animation.isRemovedOnCompletion == false)
         let from = try #require((animation.fromValue as? NSValue)?.rectValue)
@@ -159,7 +171,7 @@ final class SlideshowControllerTests {
             hostLayer: host, screenPixelSize: CGSize(width: 1920, height: 1080), showsOverlay: false)
         let item = try makeItem(id: "a")
         try FileManager.default.removeItem(at: item.fileURL)
-        await controller.show(item, settings: SaverSettings())
+        #expect(await controller.show(item, settings: SaverSettings()) == .undecodable)
         #expect(controller.lastShownID == nil)
         #expect((host.sublayers ?? []).isEmpty)
     }
@@ -181,10 +193,115 @@ final class SlideshowControllerTests {
         for await _ in entered { break }
         controller.stop()
         releaseContinuation.yield()
-        await task.value
+        #expect(await task.value == .discarded)
 
         #expect(controller.lastShownID == nil)
         #expect((host.sublayers ?? []).isEmpty)
+    }
+
+    @Test func preparedPhotoGoesOnScreenOnlyWhenShown() async throws {
+        let host = makeHost()
+        let controller = SlideshowController(
+            hostLayer: host, screenPixelSize: CGSize(width: 1920, height: 1080), showsOverlay: false)
+        await controller.show(try makeItem(id: "a"), settings: SaverSettings())
+
+        guard case .ready(let prepared) = await controller.prepare(try makeItem(id: "b"), settings: SaverSettings())
+        else {
+            Issue.record("expected a prepared photo")
+            return
+        }
+        #expect(controller.lastShownID == "a", "preparing leaves the current photo alone")
+        #expect(host.sublayers?.count == 1)
+
+        #expect(controller.show(prepared) == .shown)
+        #expect(controller.lastShownID == "b")
+    }
+
+    @Test func preparedPhotoNeverReachesAStoppedController() async throws {
+        let host = makeHost()
+        let map = try #require(solidImage())
+        let calls = MapCalls()
+        let controller = SlideshowController(
+            hostLayer: host, screenPixelSize: CGSize(width: 1920, height: 1080), showsOverlay: true,
+            mapProvider: { _, level in
+                calls.record(level)
+                return map
+            })
+        guard case .ready(let prepared) = await controller.prepare(
+            try makeItem(id: "a", latitude: 38.73, longitude: -9.14), settings: SaverSettings())
+        else {
+            Issue.record("expected a prepared photo")
+            return
+        }
+        controller.stop()
+
+        #expect(controller.show(prepared) == .discarded)
+        #expect(controller.lastShownID == nil)
+        #expect((host.sublayers ?? []).isEmpty)
+        #expect(controller.overlayModel.map == nil)
+    }
+
+    @Test func undecodablePhotoIsReportedByPrepare() async throws {
+        let controller = SlideshowController(
+            hostLayer: makeHost(), screenPixelSize: CGSize(width: 1920, height: 1080), showsOverlay: false)
+        let item = try makeItem(id: "a")
+        try FileManager.default.removeItem(at: item.fileURL)
+        guard case .undecodable = await controller.prepare(item, settings: SaverSettings()) else {
+            Issue.record("expected undecodable")
+            return
+        }
+    }
+
+    /// A map that arrives after the grace period but before the photo goes on screen is shown with the photo.
+    @Test func mapReadyByShowTimeIsShownWithThePhoto() async throws {
+        let map = try #require(solidImage())
+        let (release, releaseContinuation) = AsyncStream<Void>.makeStream()
+        let controller = SlideshowController(
+            hostLayer: makeHost(), screenPixelSize: CGSize(width: 1920, height: 1080), showsOverlay: true,
+            mapProvider: { _, _ in
+                for await _ in release { break }
+                return map
+            })
+        guard case .ready(let prepared) = await controller.prepare(
+            try makeItem(id: "a", latitude: 38.73, longitude: -9.14), settings: SaverSettings())
+        else {
+            Issue.record("expected a prepared photo")
+            return
+        }
+        releaseContinuation.yield()
+        #expect(await eventually { prepared.isMapReady })
+
+        #expect(controller.show(prepared) == .shown)
+        #expect(controller.overlayModel.map === map)
+    }
+
+    /// A photo whose successor comes late keeps moving: its Ken Burns move outlasts the delay and the fade.
+    @Test func lateSuccessorFindsThePreviousPhotoStillMoving() async throws {
+        let host = makeHost()
+        let controller = SlideshowController(
+            hostLayer: host, screenPixelSize: CGSize(width: 1920, height: 1080), showsOverlay: false)
+        let timing = SlideScheduler(secondsPerPhoto: 0.3, crossfade: SaverSettings.crossfadeSeconds)
+        guard case .ready(let first) = await controller.prepare(try makeItem(id: "a"), settings: SaverSettings())
+        else {
+            Issue.record("expected a prepared photo")
+            return
+        }
+        controller.show(first, timing: timing)
+        let shownAt = ContinuousClock.now
+        let firstLayer = try #require(host.sublayers?.last)
+
+        // The successor is due after 0.3 s but is ready only after a second.
+        try await Task.sleep(for: .seconds(1))
+        guard case .ready(let second) = await controller.prepare(try makeItem(id: "b"), settings: SaverSettings())
+        else {
+            Issue.record("expected a prepared photo")
+            return
+        }
+        controller.show(second, timing: timing)
+        let onScreen = (ContinuousClock.now - shownAt) + .seconds(timing.crossfade)
+
+        let move = try #require(firstLayer.animation(forKey: SlideshowController.kenBurnsKey))
+        #expect(.seconds(move.duration) >= onScreen, "the old photo must not freeze before it has faded out")
     }
 
     @Test func newerShowSupersedesAnOlderPendingOne() async throws {
@@ -208,7 +325,7 @@ final class SlideshowControllerTests {
         for await _ in entered { break }
         await controller.show(fast, settings: SaverSettings())
         releaseContinuation.yield()
-        await task.value
+        #expect(await task.value == .discarded)
 
         #expect(controller.lastShownID == "fast")
         #expect(host.sublayers?.count == 1)

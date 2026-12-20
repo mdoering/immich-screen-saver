@@ -18,9 +18,10 @@ struct SlideSchedulerTests {
         #expect(scheduler.nextShowDelay() == 12)
     }
 
-    @Test func animationOutlastsDisplayByCrossfade() {
+    @Test func animationOutlastsDisplayByCrossfadeAndHeadroom() {
         let scheduler = SlideScheduler(secondsPerPhoto: 10, crossfade: 1.5)
-        #expect(scheduler.animationDuration == 11.5)
-        #expect(scheduler.animationDuration > scheduler.nextShowDelay())
+        #expect(SlideScheduler.lateHeadroom >= 2, "covers a successor a couple of seconds late")
+        #expect(scheduler.animationDuration == 11.5 + SlideScheduler.lateHeadroom)
+        #expect(scheduler.animationDuration > scheduler.nextShowDelay() + scheduler.crossfade)
     }
 }
