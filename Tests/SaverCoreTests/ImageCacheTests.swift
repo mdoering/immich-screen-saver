@@ -1,0 +1,191 @@
+import CoreGraphics
+import Foundation
+import Testing
+@testable import SaverCore
+
+private func makeTempDir() -> URL {
+    FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+}
+
+private func metadata(_ id: String, key: String = "A") -> PhotoMetadata {
+    PhotoMetadata(
+        id: id, sourceKey: key, takenLocal: Date(timeIntervalSince1970: 1_700_000_000),
+        city: "Berlin", state: nil, country: "Germany", latitude: 52.5, longitude: 13.4,
+        pixelWidth: 100, pixelHeight: 80, faces: [CGRect(x: 0.1, y: 0.2, width: 0.3, height: 0.4)])
+}
+
+private func blob(_ size: Int) -> Data { Data(repeating: 7, count: size) }
+
+@Suite struct ImageCacheTests {
+    @Test func storesAndReturnsItem() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = ImageCache(directory: dir, limitBytes: 1_000_000)
+
+        let stored = try await cache.store(blob(1000), metadata: metadata("one"))
+        #expect(stored.metadata == metadata("one"))
+        #expect(try Data(contentsOf: stored.fileURL) == blob(1000))
+        #expect(stored.fileURL.pathExtension == "heic")
+
+        let fetched = await cache.item(id: "one")
+        #expect(fetched == stored)
+        #expect(await cache.item(id: "missing") == nil)
+        #expect(await cache.count == 1)
+        #expect(await cache.usageBytes > 1000)
+    }
+
+    @Test func evictsLeastRecentlyUsedWhenOverLimit() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        // Probe the per-item footprint (image + metadata JSON), then allow 2.5 items.
+        let probe = ImageCache(directory: dir.appending(path: "probe"), limitBytes: 1_000_000)
+        _ = try await probe.store(blob(1000), metadata: metadata("x"))
+        let perItem = await probe.usageBytes
+
+        let cache = ImageCache(directory: dir.appending(path: "real"), limitBytes: perItem * 5 / 2)
+        let first = try await cache.store(blob(1000), metadata: metadata("a"))
+        _ = try await cache.store(blob(1000), metadata: metadata("b"))
+        #expect(await cache.item(id: "a") != nil)  // a is now more recent than b
+        _ = try await cache.store(blob(1000), metadata: metadata("c"))
+
+        #expect(await cache.item(id: "b") == nil)
+        #expect(await cache.item(id: "a") != nil)
+        #expect(await cache.item(id: "c") != nil)
+        #expect(await cache.count == 2)
+        #expect(await cache.usageBytes <= perItem * 5 / 2)
+        #expect(!FileManager.default.fileExists(atPath: dir.appending(path: "real/photos/b.heic").path))
+        #expect(FileManager.default.fileExists(atPath: first.fileURL.path))
+    }
+
+    @Test func neverEvictsTheItemJustStored() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = ImageCache(directory: dir, limitBytes: 10)
+        _ = try await cache.store(blob(1000), metadata: metadata("a"))
+        #expect(await cache.item(id: "a") != nil)
+        _ = try await cache.store(blob(1000), metadata: metadata("b"))
+        #expect(await cache.item(id: "a") == nil)
+        #expect(await cache.item(id: "b") != nil)
+    }
+
+    @Test func setLimitEvicts() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = ImageCache(directory: dir, limitBytes: 1_000_000)
+        _ = try await cache.store(blob(1000), metadata: metadata("a"))
+        _ = try await cache.store(blob(1000), metadata: metadata("b"))
+        await cache.setLimit(0)
+        #expect(await cache.count == 0)
+        #expect(await cache.usageBytes == 0)
+    }
+
+    @Test func randomItemRespectsSourceKey() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = ImageCache(directory: dir, limitBytes: 1_000_000)
+        for id in ["a1", "a2", "a3"] { _ = try await cache.store(blob(10), metadata: metadata(id, key: "A")) }
+        _ = try await cache.store(blob(10), metadata: metadata("b1", key: "B"))
+
+        for _ in 0..<30 {
+            let pickA = await cache.randomItem(sourceKey: "A", excluding: [])
+            #expect(pickA?.metadata.sourceKey == "A")
+        }
+        #expect(await cache.randomItem(sourceKey: "B", excluding: [])?.metadata.id == "b1")
+        #expect(await cache.randomItem(sourceKey: "C", excluding: []) == nil)
+    }
+
+    @Test func randomItemHonoursExclusions() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = ImageCache(directory: dir, limitBytes: 1_000_000)
+        for id in ["a", "b", "c"] { _ = try await cache.store(blob(10), metadata: metadata(id)) }
+
+        for _ in 0..<30 {
+            let pick = await cache.randomItem(sourceKey: "A", excluding: ["a", "b"])
+            #expect(pick?.metadata.id == "c")
+        }
+        #expect(await cache.randomItem(sourceKey: "A", excluding: ["a", "b", "c"]) == nil)
+    }
+
+    @Test func clearRemovesEverything() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = ImageCache(directory: dir, limitBytes: 1_000_000)
+        let item = try await cache.store(blob(100), metadata: metadata("a"))
+        _ = try await cache.attach(assetID: "a", file: "map.png", data: blob(50))
+        try await cache.persist()
+        try await cache.clear()
+
+        #expect(await cache.count == 0)
+        #expect(await cache.usageBytes == 0)
+        #expect(await cache.item(id: "a") == nil)
+        #expect(!FileManager.default.fileExists(atPath: item.fileURL.path))
+        #expect(!FileManager.default.fileExists(atPath: dir.appending(path: "index.json").path))
+
+        // Still usable afterwards.
+        _ = try await cache.store(blob(100), metadata: metadata("b"))
+        #expect(await cache.count == 1)
+    }
+
+    @Test func indexSurvivesReopen() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = ImageCache(directory: dir, limitBytes: 1_000_000)
+        _ = try await cache.store(blob(100), metadata: metadata("a", key: "A"))
+        _ = try await cache.store(blob(100), metadata: metadata("b", key: "B"))
+        let usage = await cache.usageBytes
+        try await cache.persist()
+
+        let reopened = ImageCache(directory: dir, limitBytes: 1_000_000)
+        #expect(await reopened.count == 2)
+        #expect(await reopened.usageBytes == usage)
+        #expect(await reopened.item(id: "a")?.metadata == metadata("a", key: "A"))
+        #expect(await reopened.randomItem(sourceKey: "B", excluding: [])?.metadata.id == "b")
+    }
+
+    @Test func indexWritesAreThrottledUntilPersist() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = ImageCache(directory: dir, limitBytes: 1_000_000)
+        _ = try await cache.store(blob(100), metadata: metadata("a"))  // first write is immediate
+        _ = try await cache.store(blob(100), metadata: metadata("b"))  // within 5 s: deferred
+        #expect(await ImageCache(directory: dir, limitBytes: 1_000_000).count == 1)
+        try await cache.persist()
+        #expect(await ImageCache(directory: dir, limitBytes: 1_000_000).count == 2)
+    }
+
+    @Test func attachedMapIsEvictedWithPhoto() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = ImageCache(directory: dir, limitBytes: 1_000_000)
+        _ = try await cache.store(blob(100), metadata: metadata("a"))
+        let before = await cache.usageBytes
+        let mapURL = try await cache.attach(assetID: "a", file: "map.png", data: blob(500))
+        #expect(try Data(contentsOf: mapURL) == blob(500))
+        #expect(await cache.usageBytes == before + 500)
+
+        await cache.setLimit(0)
+        #expect(!FileManager.default.fileExists(atPath: mapURL.path))
+        #expect(await cache.usageBytes == 0)
+    }
+
+    @Test func attachToUnknownAssetThrows() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = ImageCache(directory: dir, limitBytes: 1_000_000)
+        await #expect(throws: (any Error).self) {
+            _ = try await cache.attach(assetID: "nope", file: "map.png", data: blob(5))
+        }
+    }
+
+    @Test func storingSameIDReplacesWithoutDoubleCounting() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cache = ImageCache(directory: dir, limitBytes: 1_000_000)
+        _ = try await cache.store(blob(1000), metadata: metadata("a"))
+        let once = await cache.usageBytes
+        _ = try await cache.store(blob(1000), metadata: metadata("a"))
+        #expect(await cache.usageBytes == once)
+        #expect(await cache.count == 1)
+    }
+}
