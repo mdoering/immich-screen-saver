@@ -13,13 +13,13 @@ integration:
 project:
 	xcodegen generate
 
-saver:
+saver: project
 	xcodebuild -project $(PROJECT) -scheme ImmichScreenSaver -configuration Release -derivedDataPath $(BUILD_DIR) build
 
-devhost:
+devhost: project
 	xcodebuild -project $(PROJECT) -scheme DevHost -configuration Release -derivedDataPath $(BUILD_DIR) build
 
-install:
+install: saver
 	scripts/install-saver.sh
 
 probe:

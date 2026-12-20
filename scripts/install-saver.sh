@@ -1,6 +1,8 @@
 #!/bin/sh
 set -eu
 
+cd "$(dirname "$0")/.."
+
 SRC="build/Build/Products/Release/ImmichScreenSaver.saver"
 DEST="$HOME/Library/Screen Savers"
 
