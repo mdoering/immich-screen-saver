@@ -21,10 +21,11 @@ private final class Completion: Sendable {
 /// Serves `tinyJPEG` for every variant, except for ids whose every variant fails.
 private struct FakeFetcher: ImageFetching {
     var failingIDs: Set<String> = []
+    var failure: ImmichError = .http(status: 404)
 
     func imageData(assetID: String, variant: ImageVariant) async throws -> Data {
         await Task.yield()
-        if failingIDs.contains(assetID) { throw ImmichError.http(status: 404) }
+        if failingIDs.contains(assetID) { throw failure }
         return tinyJPEG
     }
 
@@ -45,11 +46,11 @@ private struct Env {
 
     func queue(
         _ source: FakeSource, sourceKey: String = "K", failingIDs: Set<String> = [],
-        retryInterval: Duration = .seconds(60)
+        failure: ImmichError = .http(status: 404), retryInterval: Duration = .seconds(60)
     ) -> PhotoQueue {
         PhotoQueue(
             source: source, history: history, cache: cache,
-            loader: ImageLoader(fetcher: FakeFetcher(failingIDs: failingIDs), cache: cache),
+            loader: ImageLoader(fetcher: FakeFetcher(failingIDs: failingIDs, failure: failure), cache: cache),
             sourceKey: sourceKey, retryInterval: retryInterval)
     }
 
@@ -120,6 +121,45 @@ private func ids(_ prefix: String, _ count: Int) -> [String] { (0..<count).map {
 
         #expect(item?.metadata.id == "good")
         #expect(await env.history.contains("bad"), "a broken photo is not retried this cycle")
+        #expect(await queue.isOffline == false)
+    }
+
+    @Test func rejectedKeyIsSurfacedAndDoesNotCountAsOffline() async throws {
+        let env = Env()
+        defer { env.cleanUp() }
+        let source = FakeSource(ids: ids("p", 5))
+        source.setFailing(true, with: .unauthorized)
+        let queue = env.queue(source)
+
+        #expect(await queue.next(for: screenA, maxPixelSize: 64, wantFaces: false) == nil)
+        #expect(await queue.lastSourceError == .unauthorized)
+        #expect(await queue.isOffline == false)
+        #expect(source.reconnectCalls == 0)
+
+        // Each call asks the source again; the first success clears the error.
+        source.setFailing(false)
+        #expect(await queue.next(for: screenA, maxPixelSize: 64, wantFaces: false) != nil)
+        #expect(await queue.lastSourceError == nil)
+    }
+
+    @Test func otherSourceErrorsAreRecordedToo() async throws {
+        let env = Env()
+        defer { env.cleanUp() }
+        let queue = env.queue(FakeSource(ids: ids("p", 5), failing: true))
+        #expect(await queue.next(for: screenA, maxPixelSize: 64, wantFaces: false) == nil)
+        #expect(await queue.lastSourceError == .unreachable(underlying: "test"))
+        #expect(await queue.isOffline)
+    }
+
+    @Test func rejectedKeyOnImageLoadDoesNotSkipThePhoto() async throws {
+        let env = Env()
+        defer { env.cleanUp() }
+        let queue = env.queue(
+            FakeSource(ids: ["p0"], script: [["p0"]]), failingIDs: ["p0"], failure: .forbidden(permission: "asset.view"))
+
+        #expect(await queue.next(for: screenA, maxPixelSize: 64, wantFaces: false) == nil)
+        #expect(await queue.lastSourceError == .forbidden(permission: "asset.view"))
+        #expect(await !env.history.contains("p0"), "the photo is not broken, the key is")
         #expect(await queue.isOffline == false)
     }
 

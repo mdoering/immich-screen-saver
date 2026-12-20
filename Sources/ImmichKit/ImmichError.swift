@@ -19,3 +19,14 @@ public enum ImmichError: Error, Equatable, Sendable {
     /// A 2xx response whose body could not be decoded.
     case decoding(String)
 }
+
+extension ImmichError {
+    /// The server is reachable but refuses the API key (401) or a permission it lacks (403): retrying will not
+    /// help until the key changes.
+    public var rejectsKey: Bool {
+        switch self {
+        case .unauthorized, .forbidden: true
+        default: false
+        }
+    }
+}

@@ -25,6 +25,7 @@ let tinyJPEG: Data = {
 final class FakeSource: PhotoSource {
     private struct State {
         var failing: Bool
+        var failure: ImmichError = .unreachable(underlying: "test")
         var batchCalls = 0
         var reconnectCalls = 0
         var rng: SeededGenerator
@@ -46,7 +47,12 @@ final class FakeSource: PhotoSource {
 
     var batchCalls: Int { state.withLock { $0.batchCalls } }
     var reconnectCalls: Int { state.withLock { $0.reconnectCalls } }
-    func setFailing(_ failing: Bool) { state.withLock { $0.failing = failing } }
+    func setFailing(_ failing: Bool, with error: ImmichError = .unreachable(underlying: "test")) {
+        state.withLock { state in
+            state.failing = failing
+            state.failure = error
+        }
+    }
     func setHoldReconnect(_ hold: Bool) { state.withLock { $0.holdReconnect = hold } }
     var isReconnectWaiting: Bool { state.withLock { $0.reconnectGate != nil } }
     func releaseReconnect() {
@@ -60,7 +66,7 @@ final class FakeSource: PhotoSource {
         try state.withLock { state in
             let call = state.batchCalls
             state.batchCalls += 1
-            if state.failing { throw ImmichError.unreachable(underlying: "test") }
+            if state.failing { throw state.failure }
             let batch = call < script.count ? script[call] : Array(ids.shuffled(using: &state.rng).prefix(size))
             return batch.map { Asset(id: $0) }
         }
@@ -77,7 +83,7 @@ final class FakeSource: PhotoSource {
             await withCheckedContinuation { gate in state.withLock { $0.reconnectGate = gate } }
         }
         try state.withLock { state in
-            if state.failing { throw ImmichError.unreachable(underlying: "test") }
+            if state.failing { throw state.failure }
         }
     }
 }

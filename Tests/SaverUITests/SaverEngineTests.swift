@@ -113,6 +113,7 @@ final class SaverEngineTests {
         #expect(engine.state == .notConfigured)
         #expect(await eventually { controller.overlayModel.message == "Open Options to connect to your Immich server." })
         #expect(controller.lastShownID == nil)
+        #expect(await eventually { engine.activeLoopCount == 0 }, "nothing to loop over")
 
         engine.detach(screen: ScreenID(raw: 1))
         await engine.waitUntilStopped()
@@ -154,7 +155,7 @@ final class SaverEngineTests {
 
         let leftID = try #require(left.lastShownID)
         engine.detach(screen: ScreenID(raw: 1))
-        #expect(engine.activeLoopCount == 1)
+        #expect(await eventually { engine.activeLoopCount == 1 })
         #expect(await eventually { await !parts.queue.currentlyShown().contains(leftID) })
         #expect(await prefetcher.isRunning)
 
@@ -224,6 +225,114 @@ final class SaverEngineTests {
         await engine.waitUntilStopped()
     }
 
+    @Test func badKeyAtStartupShowsUnauthorizedMessage() async {
+        serveLibrary()
+        server.respond("/api/albums", status: 401)
+        server.respond("/api/search/random", status: 401)
+        let engine = makeEngine()
+        let controller = makeController()
+        engine.attach(screen: ScreenID(raw: 1), controller: controller, isPreview: false)
+
+        #expect(await eventually {
+            controller.overlayModel.message == "Your Immich server rejected the API key. Open Options to enter a valid key."
+        })
+        #expect(engine.state == .failed(.unauthorized))
+        #expect(await eventually { engine.activeLoopCount == 0 })
+        #expect(controller.lastShownID == nil)
+
+        engine.detach(screen: ScreenID(raw: 1))
+        await engine.waitUntilStopped()
+    }
+
+    @Test func revokedKeyMidRunShowsUnauthorizedMessageUntilItWorksAgain() async throws {
+        serveLibrary()
+        let engine = makeEngine()
+        engine.photoIntervalOverride = 0.05
+        engine.retryDelay = .milliseconds(50)
+        let controller = makeController()
+        engine.attach(screen: ScreenID(raw: 1), controller: controller, isPreview: false)
+        #expect(await eventually(timeout: .seconds(4)) { controller.lastShownID != nil })
+        #expect(engine.state == .running)
+
+        for key in ["/api/albums", "/api/search/random"] + fixtureImageIDs.map({ "/api/assets/\($0)/thumbnail" }) {
+            server.respond(key, status: 401)
+        }
+        #expect(await eventually {
+            controller.overlayModel.message == "Your Immich server rejected the API key. Open Options to enter a valid key."
+        })
+        #expect(engine.state == .failed(.unauthorized))
+        #expect(engine.activeLoopCount == 1, "the screen keeps checking")
+
+        serveLibrary()
+        #expect(await eventually { controller.overlayModel.message == nil && engine.state == .running })
+
+        engine.detach(screen: ScreenID(raw: 1))
+        await engine.waitUntilStopped()
+    }
+
+    @Test func captivePortalCountsAsOfflineAndThePhotoCachePlays() async throws {
+        // A captive portal answers every request with an HTML page.
+        server.respond("/api/server/version", body: Data("<html>Sign in</html>".utf8))
+        server.respond("/api/search/random", body: Data("<html>Sign in</html>".utf8))
+        let settings = SaverSettings(serverURL: server.baseURL, secondsPerPhoto: 5)
+        let cache = ImageCache(directory: cacheDirectory.appending(path: "main"), limitBytes: 10_000_000)
+        let metadata = PhotoMetadata(
+            id: "cached", sourceKey: settings.sourceKey, takenLocal: nil, city: nil, state: nil, country: nil,
+            latitude: nil, longitude: nil, pixelWidth: 16, pixelHeight: 12, faces: [])
+        _ = try await cache.store(encodedImage(width: 16, height: 12, type: .jpeg), metadata: metadata, fileExtension: "jpg")
+        try await cache.persist()
+
+        let engine = makeEngine()
+        let controller = makeController()
+        engine.attach(screen: ScreenID(raw: 1), controller: controller, isPreview: false)
+
+        #expect(await eventually(timeout: .seconds(4)) { controller.lastShownID == "cached" })
+        #expect(engine.state == .offline)
+        #expect(controller.overlayModel.message == nil)
+
+        engine.detach(screen: ScreenID(raw: 1))
+        await engine.waitUntilStopped()
+    }
+
+    @Test func staleViewCannotDetachTheLiveOne() async {
+        serveLibrary()
+        let engine = makeEngine()
+        let stale = makeController()
+        let live = makeController()
+        engine.attach(screen: ScreenID(raw: 1), controller: stale, isPreview: false)
+        engine.attach(screen: ScreenID(raw: 1), controller: live, isPreview: false)
+        engine.detach(screen: ScreenID(raw: 1), controller: stale)
+
+        #expect(await eventually(timeout: .seconds(4)) { live.lastShownID != nil })
+        #expect(engine.activeLoopCount == 1)
+        #expect(engine.pipelineCount == 1)
+        #expect(stale.lastShownID == nil)
+
+        engine.detach(screen: ScreenID(raw: 1), controller: live)
+        await engine.waitUntilStopped()
+        #expect(engine.activeLoopCount == 0)
+        #expect(engine.pipelineCount == 0)
+    }
+
+    @Test func reattachWhileConnectingKeepsOnePipelineAndShowsPhotos() async {
+        serveLibrary()
+        let engine = makeEngine()
+        let controller = makeController()
+        engine.attach(screen: ScreenID(raw: 1), controller: controller, isPreview: false)
+        engine.detach(screen: ScreenID(raw: 1), controller: controller)
+        engine.attach(screen: ScreenID(raw: 1), controller: controller, isPreview: false)
+        #expect(engine.state == .connecting)
+        #expect(engine.pipelineCount == 1)
+
+        #expect(await eventually(timeout: .seconds(4)) { controller.lastShownID != nil })
+        #expect(await eventually { engine.activeLoopCount == 1 })
+        #expect(engine.state == .running)
+
+        engine.detach(screen: ScreenID(raw: 1), controller: controller)
+        await engine.waitUntilStopped()
+        #expect(engine.activeLoopCount == 0)
+    }
+
     @Test func reloadSettingsRebuildsThePipeline() async throws {
         serveLibrary()
         let engine = makeEngine()
@@ -233,7 +342,7 @@ final class SaverEngineTests {
         let before = try #require(await engine.parts(isPreview: false))
 
         engine.reloadSettings()
-        #expect(engine.activeLoopCount == 1)
+        #expect(engine.pipelineCount == 1)
         let after = try #require(await engine.parts(isPreview: false))
         #expect(after.queue !== before.queue)
         await engine.waitUntilStopped()

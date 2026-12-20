@@ -90,20 +90,27 @@ public final class SaverEngine {
     var initialOffsetRange: ClosedRange<Double> = 0...3
     /// Wait before asking the queue again after it had nothing.
     var retryDelay: Duration = .seconds(5)
+    /// Replaces `secondsPerPhoto` between photos, which settings clamp to at least 5 s. For tests.
+    var photoIntervalOverride: Double?
 
     /// Keyed by `isPreview`.
     private var pipelines: [Bool: Pipeline] = [:]
     private var attachments: [ScreenID: Attachment] = [:]
     /// Per `isPreview`: the latest release or teardown; a new pipeline of that kind starts after it.
     private var stopping: [Bool: Task<Void, Never>] = [:]
+    /// Loops whose task has not returned yet, attached or not.
+    private var liveLoops: Set<Int> = []
+    private var nextLoopID = 0
+    private var nextPipelineID = 0
     private static var atlasWarmed = false
 
     public var state: EngineState {
         (pipelines[false] ?? pipelines[true])?.state ?? .idle
     }
 
-    /// Screens with a slideshow loop.
-    var activeLoopCount: Int { attachments.count }
+    /// Slideshow loops still running (a loop ends when cancelled, or when it has only a message to show).
+    var activeLoopCount: Int { liveLoops.count }
+    var pipelineCount: Int { pipelines.count }
 
     /// - Parameters:
     ///   - cacheDirectory: holds `main/` (the saver) and `preview/` (System Settings) photo caches.
@@ -131,16 +138,25 @@ public final class SaverEngine {
         if attachments[screen] != nil { detach(screen: screen) }
         let pipeline = pipelines[isPreview] ?? startPipeline(isPreview: isPreview, controller: controller)
         pipeline.screens.insert(screen)
+        let loopID = nextLoopID
+        nextLoopID += 1
+        liveLoops.insert(loopID)
         let loop = Task { [weak self] in
             guard let self else { return }
             await self.run(screen: screen, controller: controller, pipeline: pipeline)
+            self.liveLoops.remove(loopID)
         }
         attachments[screen] = Attachment(controller: controller, isPreview: isPreview, loop: loop)
     }
 
     /// Stops the screen's loop and clears its controller. The last screen of a pipeline tears it down.
-    public func detach(screen: ScreenID) {
-        guard let attachment = attachments.removeValue(forKey: screen) else { return }
+    ///
+    /// With `controller`, only that controller's attachment is detached: a stale view whose screen was taken
+    /// over by a newer one cannot stop the newer slideshow.
+    public func detach(screen: ScreenID, controller: SlideshowController? = nil) {
+        guard let attachment = attachments[screen] else { return }
+        if let controller, attachment.controller !== controller { return }
+        attachments[screen] = nil
         attachment.loop.cancel()
         attachment.controller.stop()
         let kind = attachment.isPreview
@@ -155,8 +171,11 @@ public final class SaverEngine {
         let previous = stopping[kind]
         let parts = pipeline.parts
         let starter = isLast ? pipeline.prefetchStarter : nil
+        let loop = attachment.loop
         stopping[kind] = Task {
             await previous?.value
+            // Released only once the loop has returned, so it cannot claim a photo for the screen afterwards.
+            await loop.value
             guard let parts = await parts?.value else { return }
             await parts.queue.release(screen: screen)
             guard isLast else { return }
@@ -178,7 +197,8 @@ public final class SaverEngine {
         }
     }
 
-    /// Waits until every detached screen is released and every torn down pipeline has persisted its state.
+    /// Waits until every detached screen's loop has returned and its photo is released, and every torn down
+    /// pipeline has persisted its state.
     public func waitUntilStopped() async {
         for task in Array(stopping.values) { await task.value }
     }
@@ -193,8 +213,10 @@ public final class SaverEngine {
 
     private func startPipeline(isPreview: Bool, controller: SlideshowController) -> Pipeline {
         let settings = settingsStore.load()
+        nextPipelineID += 1
         guard let endpoint = settings.endpoint, let apiKey = secretStore.apiKey(), !apiKey.isEmpty else {
-            let pipeline = Pipeline(settings: settings, state: .notConfigured, parts: nil, connection: nil)
+            let pipeline = Pipeline(
+                id: nextPipelineID, settings: settings, state: .notConfigured, parts: nil, connection: nil)
             pipelines[isPreview] = pipeline
             return pipeline
         }
@@ -212,18 +234,16 @@ public final class SaverEngine {
             await previous?.value
             return await Self.buildParts(config, source: source, client: client)
         }
-        let connectTask = Task { await Self.connect(client) }
-        let pipeline = Pipeline(settings: settings, state: .connecting, parts: parts, connection: connectTask)
+        let needsAlbums = !settings.albumIDs.isEmpty
+        let connectTask = Task { await Self.connect(client, source: source, needsAlbums: needsAlbums) }
+        let pipeline = Pipeline(
+            id: nextPipelineID, settings: settings, state: .connecting, parts: parts, connection: connectTask)
         pipelines[isPreview] = pipeline
 
-        Task { [weak pipeline] in
+        Task { [weak self, weak pipeline] in
             let outcome = await connectTask.value
-            guard !Task.isCancelled, let pipeline, pipeline.state == .connecting else { return }
-            switch outcome {
-            case .connected: pipeline.state = .running
-            case .offline: pipeline.state = .offline
-            case .failed(let error): pipeline.state = .failed(error)
-            }
+            guard !Task.isCancelled, let self, let pipeline else { return }
+            self.apply(outcome, to: pipeline)
         }
         if !isPreview {
             pipeline.prefetchStarter = Task {
@@ -235,6 +255,26 @@ public final class SaverEngine {
             if settings.showInfoLine, settings.showMiniMap { warmAtlas() }
         }
         return pipeline
+    }
+
+    /// Records the connect result. The loops do not wait for it; a failure stops every screen of the pipeline
+    /// and leaves the message on it.
+    private func apply(_ outcome: ConnectOutcome, to pipeline: Pipeline) {
+        switch outcome {
+        case .connected:
+            if pipeline.state == .connecting { pipeline.state = .running }
+        case .offline:
+            if pipeline.state == .connecting { pipeline.state = .offline }
+        case .failed(let error):
+            pipeline.connectFailure = error
+            pipeline.state = .failed(error)
+            for screen in pipeline.screens {
+                guard let attachment = attachments[screen] else { continue }
+                attachment.loop.cancel()
+                attachment.controller.stop()
+                attachment.controller.showMessage(Self.message(for: error))
+            }
+        }
     }
 
     /// The largest screen's long edge in pixels, zoomed: what the prefetcher downscales to.
@@ -274,15 +314,23 @@ public final class SaverEngine {
         return PipelineParts(cache: cache, history: history, queue: queue, prefetcher: prefetcher)
     }
 
-    /// Unreachable servers and HTTP errors count as offline (the queue retries); anything else needs the user.
+    /// Probes the server, then checks the key with an authenticated call: the album list, which also gives the
+    /// source its album weights. Unreachable servers, HTTP errors and undecodable answers (a captive portal)
+    /// count as offline, and the queue retries; a too old server or a rejected key needs the user. A key
+    /// without album permission only matters when albums are selected.
     @concurrent
-    private nonisolated static func connect(_ client: ImmichClient) async -> ConnectOutcome {
+    private nonisolated static func connect(
+        _ client: ImmichClient, source: SelectionSource, needsAlbums: Bool
+    ) async -> ConnectOutcome {
         do {
             _ = try await client.connect()
+            let albums = try await client.albums()
+            await source.provide(albums: albums)
             return .connected
         } catch let error as ImmichError {
             switch error {
-            case .unreachable, .http: return .offline
+            case .unreachable, .http, .decoding: return .offline
+            case .forbidden where !needsAlbums: return .connected
             default: return .failed(error)
             }
         } catch {
@@ -292,42 +340,57 @@ public final class SaverEngine {
 
     // MARK: Loop
 
+    /// Shows photos on one screen until cancelled. It does not wait for the connect check, so a cached photo
+    /// can show at once; when that check fails, `apply` cancels the loop and shows the message.
     private func run(screen: ScreenID, controller: SlideshowController, pipeline: Pipeline) async {
-        guard let partsTask = pipeline.parts, let connection = pipeline.connection else {
+        guard let partsTask = pipeline.parts else {
             controller.showMessage(Self.notConfiguredMessage)
             return
         }
         let scheduler = SlideScheduler(
-            secondsPerPhoto: pipeline.settings.secondsPerPhoto, crossfade: SaverSettings.crossfadeSeconds,
-            initialOffsetRange: initialOffsetRange)
-        var rng = SystemRandomNumberGenerator()
-        let firstShow = ContinuousClock.now + .seconds(scheduler.firstShowDelay(rng: &rng))
-
-        if case .failed(let error) = await connection.value {
-            if !Task.isCancelled { controller.showMessage(Self.message(for: error)) }
-            return
-        }
+            secondsPerPhoto: photoIntervalOverride ?? pipeline.settings.secondsPerPhoto,
+            crossfade: SaverSettings.crossfadeSeconds, initialOffsetRange: initialOffsetRange)
         let parts = await partsTask.value
-        guard await Self.sleep(until: firstShow) else { return }
-
         let maxPixelSize = Self.zoomedPixelSize(
             longEdge: max(controller.screenPixelSize.width, controller.screenPixelSize.height))
+        var isFirstPhoto = true
         var holdsPhoto = false
+
         while !Task.isCancelled {
+            if let failure = pipeline.connectFailure {
+                controller.showMessage(Self.message(for: failure))
+                return
+            }
             if holdsPhoto { await parts.queue.release(screen: screen) }
             let item = await parts.queue.next(for: screen, maxPixelSize: maxPixelSize, wantFaces: true)
+            holdsPhoto = item != nil
             let offline = await parts.queue.isOffline
-            guard !Task.isCancelled else { return }
-            pipeline.state = offline ? .offline : .running
+            let sourceError = await parts.queue.lastSourceError
+            guard !Task.isCancelled, pipeline.connectFailure == nil else { continue }
+
+            if let sourceError, sourceError.rejectsKey {
+                // A key revoked mid-run: say so rather than play on; keep asking in case it is restored.
+                pipeline.state = .failed(sourceError)
+                controller.showMessage(Self.message(for: sourceError))
+                guard await Self.sleep(for: retryDelay) else { return }
+                continue
+            }
+            if pipeline.state != .connecting { pipeline.state = offline ? .offline : .running }
             guard let item else {
-                holdsPhoto = false
                 controller.showMessage(offline ? Self.offlineMessage : Self.noPhotosMessage)
                 guard await Self.sleep(for: retryDelay) else { return }
                 continue
             }
+            if isFirstPhoto {
+                // The random offset starts once a photo is ready, so screens stay out of step after a slow start.
+                isFirstPhoto = false
+                var rng = SystemRandomNumberGenerator()
+                guard await Self.sleep(for: .seconds(scheduler.firstShowDelay(rng: &rng))),
+                    pipeline.connectFailure == nil
+                else { continue }
+            }
             controller.showMessage(nil)
             await controller.show(item, settings: pipeline.settings)
-            holdsPhoto = true
             guard await Self.sleep(for: .seconds(scheduler.nextShowDelay())) else { return }
         }
     }
@@ -335,11 +398,6 @@ public final class SaverEngine {
     /// False when cancelled.
     private static func sleep(for duration: Duration) async -> Bool {
         try? await Task.sleep(for: duration)
-        return !Task.isCancelled
-    }
-
-    private static func sleep(until deadline: ContinuousClock.Instant) async -> Bool {
-        try? await Task.sleep(until: deadline, clock: .continuous)
         return !Task.isCancelled
     }
 
@@ -369,22 +427,31 @@ public final class SaverEngine {
     ) -> SlideshowController.MapProvider {
         { [weak self] metadata, level in
             let scaleFactor = await scale()
-            let cache = await self?.mainCache()
-            return await Self.mapImage(for: metadata, level: level, scale: scaleFactor, cache: cache)
+            guard let (cache, pipelineID) = await self?.mainCache() else {
+                return await Self.mapImage(for: metadata, level: level, scale: scaleFactor, cache: nil)
+            }
+            return await Self.mapImage(
+                for: metadata, level: level, scale: scaleFactor, cache: cache,
+                isCurrent: { [weak self] in await self?.isMainPipeline(pipelineID) ?? false })
         }
     }
 
-    private func mainCache() async -> ImageCache? {
-        guard let task = pipelines[false]?.parts else { return nil }
-        return await task.value.cache
+    private func mainCache() async -> (ImageCache, Int)? {
+        guard let pipeline = pipelines[false], let task = pipeline.parts else { return nil }
+        return (await task.value.cache, pipeline.id)
+    }
+
+    private func isMainPipeline(_ id: Int) -> Bool {
+        pipelines[false]?.id == id
     }
 
     /// World and country maps are drawn from the bundled atlas every time. The local map is a MapKit snapshot,
     /// kept beside the photo in the cache as `map-local.png`; when there is no snapshot (offline), the country
-    /// map stands in and nothing is cached.
+    /// map stands in and nothing is cached. Nothing is stored either once the request was cancelled or
+    /// `isCurrent` says the cache belongs to a pipeline that has been torn down.
     nonisolated static func mapImage(
         for metadata: PhotoMetadata, level: MapLevel, scale: CGFloat, cache: ImageCache?,
-        renderer: MiniMapRenderer = MiniMapRenderer()
+        renderer: MiniMapRenderer = MiniMapRenderer(), isCurrent: @Sendable () async -> Bool = { true }
     ) async -> CGImage? {
         guard let latitude = metadata.latitude, let longitude = metadata.longitude else { return nil }
         guard level == .local else {
@@ -404,7 +471,7 @@ public final class SaverEngine {
             return await renderer.image(
                 latitude: latitude, longitude: longitude, level: .country, pointSize: mapPointSize, scale: scale)
         }
-        if let cache, let png = pngData(image) {
+        if let cache, !Task.isCancelled, await isCurrent(), let png = pngData(image) {
             _ = try? await cache.attach(assetID: metadata.id, file: localMapFile, data: png)
         }
         return image
@@ -424,8 +491,11 @@ public final class SaverEngine {
 /// The photo pipeline of one kind (main saver or preview).
 @MainActor
 private final class Pipeline {
+    let id: Int
     let settings: SaverSettings
     var state: EngineState
+    /// Set when the connect check failed for a reason only the user can fix; the loops stop.
+    var connectFailure: ImmichError?
     /// Nil when not configured.
     let parts: Task<PipelineParts, Never>?
     let connection: Task<ConnectOutcome, Never>?
@@ -434,9 +504,10 @@ private final class Pipeline {
     var screens: Set<ScreenID> = []
 
     init(
-        settings: SaverSettings, state: EngineState, parts: Task<PipelineParts, Never>?,
+        id: Int, settings: SaverSettings, state: EngineState, parts: Task<PipelineParts, Never>?,
         connection: Task<ConnectOutcome, Never>?
     ) {
+        self.id = id
         self.settings = settings
         self.state = state
         self.parts = parts
@@ -466,8 +537,9 @@ private enum ConnectOutcome: Sendable {
     case failed(ImmichError)
 }
 
-/// Random photos for the configured selection. The album list (for the album weights) is fetched on first
-/// use, so a saver that starts offline still weighs albums correctly once the server is back.
+/// Random photos for the configured selection. The album list (for the album weights) comes from the engine's
+/// key check or, failing that, is fetched on first use, so a saver that starts offline still weighs albums
+/// correctly once the server is back.
 actor SelectionSource: PhotoSource {
     private let client: ImmichClient
     private let albumIDs: [String]
@@ -490,6 +562,12 @@ actor SelectionSource: PhotoSource {
 
     func reconnect() async throws {
         _ = try await client.connect()
+    }
+
+    /// Hands over an album list fetched elsewhere (the engine's key check), saving a request.
+    func provide(albums: [Album]) {
+        guard resolved == nil else { return }
+        resolved = ImmichPhotoSource(client: client, albumIDs: albumIDs, favoritesOnly: favoritesOnly, albums: albums)
     }
 
     private func source() async throws -> ImmichPhotoSource {

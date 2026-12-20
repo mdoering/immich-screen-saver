@@ -49,7 +49,7 @@ final class ImmichScreenSaverView: ScreenSaverView {
     override func startAnimation() {
         super.startAnimation()
         guard let controller else { return }
-        if let attachedScreen { SaverEngine.shared.detach(screen: attachedScreen) }
+        detach()
 
         // Photos are fetched for what is on screen: the whole display, or just the preview's thumbnail.
         let screen = window?.screen
@@ -62,7 +62,8 @@ final class ImmichScreenSaverView: ScreenSaverView {
         attachedScreen = id
 
         if lifecycle == nil {
-            lifecycle = LifecycleGuard(isPreview: isPreview) { [weak self] in self?.detach() }
+            // Stopping through stopAnimation also halts ScreenSaverView's own animation timer.
+            lifecycle = LifecycleGuard(isPreview: isPreview) { [weak self] in self?.stopAnimation() }
         }
         lifecycle?.cancelPendingExit()
         SaverEngine.shared.attach(screen: id, controller: controller, isPreview: isPreview)
@@ -76,7 +77,8 @@ final class ImmichScreenSaverView: ScreenSaverView {
     private func detach() {
         guard let attachedScreen else { return }
         self.attachedScreen = nil
-        SaverEngine.shared.detach(screen: attachedScreen)
+        // Owner-checked: if a newer view took over this screen, its slideshow keeps running.
+        SaverEngine.shared.detach(screen: attachedScreen, controller: controller)
     }
 
     /// The display number of `screen`, or a fresh negative id without one.

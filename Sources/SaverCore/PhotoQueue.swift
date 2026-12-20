@@ -52,8 +52,13 @@ public actor PhotoQueue {
     private var unsavedCount = 0
     private var isShutDown = false
 
-    /// True when the last source call failed.
+    /// True when the last source call failed for want of a network. A rejected key does not count: the server
+    /// answered, and the queue keeps asking it on every call.
     public private(set) var isOffline = false
+
+    /// The error of the last failed source call or image load, cleared by the next successful source call.
+    /// A key rejection (`ImmichError.rejectsKey`) is surfaced here instead of turning the queue offline.
+    public private(set) var lastSourceError: ImmichError?
 
     public init(
         source: any PhotoSource, history: ShownHistory, cache: ImageCache, loader: ImageLoader,
@@ -98,7 +103,14 @@ public actor PhotoQueue {
                         if Task.isCancelled || error is CancellationError { return nil }
                         if let immichError = error as? ImmichError, case .unreachable = immichError {
                             // The network is gone, not the photo: keep it for later and play from the cache.
+                            lastSourceError = immichError
                             noteSourceFailure()
+                            buffer.append(asset)
+                            break loading
+                        }
+                        if let immichError = error as? ImmichError, immichError.rejectsKey {
+                            // The key is refused, not the photo: keep it and report the error.
+                            lastSourceError = immichError
                             buffer.append(asset)
                             break loading
                         }
@@ -200,36 +212,50 @@ public actor PhotoQueue {
         let source = self.source
         let size = batchSize
         retryTask = Task {
-            var batch: [Asset]?
+            let outcome: Result<[Asset], any Error>
             do {
                 try await source.reconnect()
-                batch = try await source.randomBatch(size: size)
+                outcome = .success(try await source.randomBatch(size: size))
             } catch {
-                batch = nil
+                outcome = .failure(error)
             }
-            self.finishRetry(with: batch)
+            self.finishRetry(with: outcome)
         }
     }
 
-    private func finishRetry(with batch: [Asset]?) {
+    private func finishRetry(with outcome: Result<[Asset], any Error>) {
         retryTask = nil
         guard !isShutDown else { return }
-        guard let batch else {
-            lastSourceFailure = clock.now
-            return
+        switch outcome {
+        case .success(let batch):
+            var known = Set(buffer.map(\.id))
+            buffer.append(contentsOf: batch.filter { known.insert($0.id).inserted })
+            isOffline = false
+            lastSourceError = nil
+        case .failure(let error):
+            let immichError = error as? ImmichError
+            if immichError != nil { lastSourceError = immichError }
+            if immichError?.rejectsKey == true {
+                // Reachable again, but the key is refused: ask on every call and let the error surface.
+                isOffline = false
+            } else {
+                lastSourceFailure = clock.now
+            }
         }
-        var known = Set(buffer.map(\.id))
-        buffer.append(contentsOf: batch.filter { known.insert($0.id).inserted })
-        isOffline = false
     }
 
     private func fetchBatch() async -> [Asset]? {
         do {
             let batch = try await source.randomBatch(size: batchSize)
             isOffline = false
+            lastSourceError = nil
             return batch
+        } catch is CancellationError {
+            return nil
         } catch {
-            if !(error is CancellationError) { noteSourceFailure() }
+            let immichError = error as? ImmichError
+            if immichError != nil { lastSourceError = immichError }
+            if immichError?.rejectsKey != true { noteSourceFailure() }
             return nil
         }
     }
