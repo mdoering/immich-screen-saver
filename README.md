@@ -46,25 +46,33 @@ The build is signed ad hoc, which is fine for a bundle you built on the Mac that
 
 ## First run
 
-1. Open **System Settings > Screen Saver** and choose **Immich Screen Saver**.
-2. Click **Options...** and fill in:
+1. Open **System Settings > Wallpaper > Screen Saver...** and choose **ImmichScreenSaver**. On macOS 26 each display can have its own screen saver: with several displays, choose it for each one.
+2. Click **Options...**. If nothing happens, quit System Settings (**⌘Q**, closing the window is not enough), open it again and click **Options...** once more: on macOS 26 the button often works only on the first click after System Settings starts. This is a macOS bug that other screen savers have too. Then fill in:
    - **Address**: your server, for example `https://immich.example.com`.
    - **Fallback address** (optional): tried when the first address cannot be reached, for example a different address when you are away from home.
    - **API key**: the key from above. Click **Test Connection**: it checks that the address answers and the server version, then, with the key, lists your albums (`album.read`), picks a random photo the way the saver does (`asset.read`) and loads its preview (`asset.view`). It names whatever fails. Without `album.read` it still says "Connected", with a note, as long as you show the whole library.
    - **Photos**: whole library or selected albums (loaded after a successful test), and favorites only.
    - **Display**: seconds per photo (default 10), info line, mini map, a home location (search for a place, or enter its latitude and longitude) and the cache size (default 2 GB).
 3. Click **Save**. The preview in System Settings starts showing photos.
+4. To try it right away: `open -a ScreenSaverEngine` starts the screen saver (move the mouse to stop it). A hot corner (**System Settings > Desktop & Dock > Hot Corners...**) is handy too.
 
 Until the address and the key are both set, the saver shows "Open Options to connect to your Immich server." instead of a black screen.
 
 ## Server address
 
-<!-- update from docs/host-findings.md -->
+Tested on macOS 26 from inside the screen saver host (details in [docs/host-findings.md](docs/host-findings.md)):
 
-- **Use an HTTPS address with a valid certificate** (for example `https://immich.example.com`). That is what this saver is built for.
-- Plain `http://` addresses, and LAN addresses or `.local` names, may be blocked by the macOS screen saver sandbox. What exactly is allowed is still being confirmed.
-- When macOS blocks an address, the saver and the Options sheet show: "This Mac's screen saver can't reach this server address. Use an HTTPS address for your Immich server."
-- Self-signed certificates and servers behind a login proxy (Cloudflare Access, Authelia, basic auth) are not supported yet.
+| Address | Works |
+|---|---|
+| `https://` with a valid certificate, e.g. `https://immich.example.com` | yes |
+| `http://` to a LAN IP, e.g. `http://192.168.1.20:2283` | yes |
+| `http://` to a `.local` name, e.g. `http://nas.local:2283` | yes |
+| `https://` with a self-signed certificate | no: macOS rejects the certificate |
+
+- A good setup for a laptop: the HTTPS address as **Address** and the LAN address as **Fallback address**, or the other way round. The saver tries the first address, then the fallback, and remembers which one answered.
+- With a self-signed certificate, use the plain `http://` LAN address instead, or give the server a real certificate (for example from Let's Encrypt through your reverse proxy).
+- Should a future macOS block an address, the saver and the Options sheet show: "This Mac's screen saver can't reach this server address. Use an HTTPS address for your Immich server."
+- Servers behind a login proxy (Cloudflare Access, Authelia, basic auth) are not supported.
 
 ## How it picks images
 
@@ -90,9 +98,9 @@ The API key is kept in the Keychain when the screen saver host allows it, otherw
 
 ## Troubleshooting
 
-### The saver still shows after I changed it, or an old version keeps running
+### Another screen saver shows, or an old version keeps running
 
-macOS keeps the screen saver host alive. Stop it and it restarts with the current bundle:
+On macOS 26 the screen saver host (`legacyScreenSaver`) keeps running after the screen saver stops, with old saver instances still loaded inside it. It can even start the previously selected screen saver again. This saver ends its own host process a few seconds after it stops, so the next start loads fresh. Another screen saver that does not do this can leave a host behind; stop it and it restarts with the current selection:
 
 ```sh
 killall legacyScreenSaver
@@ -100,16 +108,19 @@ killall legacyScreenSaver
 
 `make install` does this for you.
 
+### The second display shows Apple's screen saver
+
+Each display has its own screen saver setting on macOS 26. Choose **ImmichScreenSaver** for every display in **System Settings > Wallpaper > Screen Saver...**.
+
 ### Options won't open
 
-On some macOS versions the **Options...** button does nothing. The saver reads its settings from the screen saver host's own preferences, so you can write them from Terminal instead. This recipe follows what the code reads; it has not yet been confirmed on a real macOS 26 host, so check each step.
+First try the fix from [First run](#first-run): quit System Settings with **⌘Q**, open it again and click **Options...** once. That works on macOS 26.
 
-The host is sandboxed (`com.apple.ScreenSaver.Engine.legacyScreenSaver`), so the preferences live in its container. `ScreenSaverDefaults` stores them per host, in a file named after the module `io.github.mdoering.ImmichScreenSaver` plus your Mac's hardware UUID:
+If it still does not open, you can write the settings from Terminal. The saver reads them from the screen saver host's own preferences, in its sandbox container, in a per-host file for the module `io.github.mdoering.ImmichScreenSaver`. This was checked on macOS 26:
 
 ```sh
 PREFS=~/Library/Containers/com.apple.ScreenSaver.Engine.legacyScreenSaver/Data/Library/Preferences/ByHost
-UUID=$(ioreg -d2 -c IOPlatformExpertDevice | awk -F'"' '/IOPlatformUUID/{print $4}')
-DOMAIN="$PREFS/io.github.mdoering.ImmichScreenSaver.$UUID"
+DOMAIN="$PREFS/io.github.mdoering.ImmichScreenSaver"   # defaults adds your Mac's hardware UUID itself
 mkdir -p "$PREFS"
 
 defaults write "$DOMAIN" settings.v1 -string '{
@@ -122,20 +133,19 @@ defaults write "$DOMAIN" settings.v1 -string '{
   "home": {"latitude": 52.52, "longitude": 13.405, "label": "Home"},
   "cacheLimitBytes": 2000000000
 }'
-defaults write "$DOMAIN" apiKey -string 'YOUR_IMMICH_API_KEY'
 
 killall legacyScreenSaver
 ```
 
 Notes:
 
-- The `-string` is required. Without it `defaults` cannot parse the JSON and refuses to write. With it, the JSON is stored as text, which the saver decodes as it does the settings saved by the Options sheet.
+- Give the path without the UUID: in a `ByHost` folder `defaults` appends the hardware UUID to the file name by itself (`io.github.mdoering.ImmichScreenSaver.<UUID>.plist`). Adding it yourself gives a file with the UUID twice, which the saver never reads.
+- The `-string` is required. Without it `defaults` cannot parse the JSON and refuses to write. The saver decodes the text the same way as the settings saved by the Options sheet.
 - Every field is optional except `serverURL`; missing ones take their defaults. Other fields: `"fallbackURL"` (a second address), `"albumIDs"` (a list of album ids from Immich), `"favoritesOnly"`, `"cacheLimitBytes"`. `secondsPerPhoto` is limited to 5 to 300. Omit `"home"` for no distance.
-- The API key has two possible homes. The saver tries the Keychain (service `io.github.mdoering.ImmichScreenSaver`, account `apiKey`) from inside the host, and uses the `apiKey` preference above only when the Keychain does not work there. If the saver still says "Open Options to connect to your Immich server." after the commands above, the host is probably using the Keychain. A Keychain item created with `security add-generic-password` may not be readable by the sandboxed host, and that has not been tested. Please open an issue with what you see.
-- The `apiKey` preference is stored as plain text in that plist. Protect it like the key itself.
-- To start over: delete the plist (`rm "$DOMAIN.plist"`) and run `killall legacyScreenSaver`.
+- The API key is not part of this file. The saver keeps it in the Keychain (service `io.github.mdoering.ImmichScreenSaver`, account `apiKey`), which works inside the screen saver host on macOS 26, so it has to be entered once in **Options...**. A Keychain item created from Terminal with `security add-generic-password` is probably not readable by the sandboxed host; that has not been tested.
+- To start over: `defaults delete "$DOMAIN"` and `killall legacyScreenSaver`.
 
-If you are using DevHost (see below) instead of the installed saver, the domain is simply `io.github.mdoering.ImmichScreenSaver.DevHost`: `defaults write io.github.mdoering.ImmichScreenSaver.DevHost settings.v1 -string '<json>'`, and the same for `apiKey`.
+If you are using DevHost (see below) instead of the installed saver, the domain is simply `io.github.mdoering.ImmichScreenSaver.DevHost`: `defaults write io.github.mdoering.ImmichScreenSaver.DevHost settings.v1 -string '<json>'`, and `apiKey` the same way (DevHost keeps the key in its preferences, not the Keychain).
 
 ### Where the cache and history are
 
