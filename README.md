@@ -5,7 +5,7 @@ A native macOS screen saver that shows the photos of your self-hosted [Immich](h
 <!-- screenshot: add after first real run -->
 
 - Full-screen photos with a slow Ken Burns zoom and pan, crossfading from one photo to the next.
-- Every display runs on its own: two screens show different photos at different moments.
+- Every display runs on its own, and the displays take turns: with two screens at 10 s per photo, one of them changes every 5 s.
 - Random order that does not repeat. What has been shown is remembered between sessions, and each screen shows a different photo (unless your selection has fewer photos than screens).
 - Photos only. Videos, archived photos, Locked Folder photos and trashed photos are never shown.
 - Choose the whole library or selected albums, optionally favorites only.
