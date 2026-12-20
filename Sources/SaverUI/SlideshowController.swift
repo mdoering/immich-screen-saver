@@ -266,13 +266,14 @@ public final class SlideshowController {
         layer.frame = hostLayer.bounds
         layer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
         layer.contentsGravity = .resize
+        let move = Self.kenBurnsAnimation(
+            from: start, to: end, planned: scheduler.plannedMoveDuration, total: scheduler.animationDuration)
         layer.contents = image
-        layer.contentsRect = end
+        layer.contentsRect = Self.lateTail(from: start, to: end, planned: scheduler.plannedMoveDuration,
+                                           extra: scheduler.animationDuration - scheduler.plannedMoveDuration)
         layer.opacity = 1
 
-        layer.add(
-            Self.kenBurnsAnimation(from: start, to: end, duration: scheduler.animationDuration),
-            forKey: Self.kenBurnsKey)
+        layer.add(move, forKey: Self.kenBurnsKey)
 
         // The fade gets its own transaction, so its completion block runs when the fade ends (or is removed),
         // not when the much longer Ken Burns move does. Then the photo underneath is no longer visible.
@@ -299,17 +300,43 @@ public final class SlideshowController {
     }
 
     /// Pans and zooms `contentsRect` linearly and holds the end crop until the layer is removed.
-    nonisolated static func kenBurnsAnimation(from start: CGRect, to end: CGRect, duration: Double)
-        -> CABasicAnimation
+    /// The Ken Burns move: the whole planned path from `start` to `end` over `planned` seconds (the photo's time
+    /// on screen plus the fade), then a tail at the same speed until `total`, which only shows when the next photo
+    /// is late. The full path is seen whenever the next photo comes on time.
+    nonisolated static func kenBurnsAnimation(from start: CGRect, to end: CGRect, planned: Double, total: Double)
+        -> CAKeyframeAnimation
     {
-        let animation = CABasicAnimation(keyPath: "contentsRect")
-        animation.fromValue = NSValue(rect: start)
-        animation.toValue = NSValue(rect: end)
-        animation.duration = duration
+        let animation = CAKeyframeAnimation(keyPath: "contentsRect")
+        let extra = max(total - planned, 0)
+        let tail = lateTail(from: start, to: end, planned: planned, extra: extra)
+        animation.values = [NSValue(rect: start), NSValue(rect: end), NSValue(rect: tail)]
+        let split = total > 0 ? min(max(planned / total, 0), 1) : 1
+        animation.keyTimes = [0, NSNumber(value: split), 1]
+        animation.calculationMode = .linear
         animation.timingFunction = CAMediaTimingFunction(name: .linear)
+        animation.duration = total
         animation.fillMode = .forwards
         animation.isRemovedOnCompletion = false
         return animation
+    }
+
+    /// Where the move would be `extra` seconds past `end` at the planned speed, kept safe: it never zooms out past
+    /// the widest planned crop (which is known to stay inside the photo), zooms in at most 3% more than planned
+    /// (the photo was fetched with a little margin), and stays inside the photo.
+    nonisolated static func lateTail(from start: CGRect, to end: CGRect, planned: Double, extra: Double) -> CGRect {
+        guard planned > 0, extra > 0, end.width > 0, end.height > 0, start.width > 0 else { return end }
+        let k = extra / planned
+        // Size: continue the zoom, scaling width and height together so the crop keeps the screen's shape.
+        let widest = max(start.width, end.width)
+        var width = end.width + (end.width - start.width) * k
+        width = min(max(width, end.width / 1.03), widest)
+        let scale = width / end.width
+        let size = CGSize(width: end.width * scale, height: end.height * scale)
+        // Centre: continue the pan, then keep the whole crop inside the unit rect.
+        let centre = CGPoint(x: end.midX + (end.midX - start.midX) * k, y: end.midY + (end.midY - start.midY) * k)
+        let x = min(max(centre.x - size.width / 2, 0), max(1 - size.width, 0))
+        let y = min(max(centre.y - size.height / 2, 0), max(1 - size.height, 0))
+        return CGRect(origin: CGPoint(x: x, y: y), size: size)
     }
 
     nonisolated static func fadeInAnimation(duration: Double) -> CABasicAnimation {

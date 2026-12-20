@@ -143,16 +143,45 @@ final class SlideshowControllerTests {
 
         let layer = try #require(host.sublayers?.last)
         let animation = try #require(
-            layer.animation(forKey: SlideshowController.kenBurnsKey) as? CABasicAnimation)
+            layer.animation(forKey: SlideshowController.kenBurnsKey) as? CAKeyframeAnimation)
         #expect(animation.keyPath == "contentsRect")
         // 20 s on screen, the 1.5 s fade, and headroom for a late successor.
-        #expect(animation.duration == 20 + 1.5 + SlideScheduler.lateHeadroom)
+        let total = 20 + 1.5 + SlideScheduler.lateHeadroom
+        #expect(animation.duration == total)
         #expect(animation.fillMode == .forwards)
         #expect(animation.isRemovedOnCompletion == false)
-        let from = try #require((animation.fromValue as? NSValue)?.rectValue)
-        let to = try #require((animation.toValue as? NSValue)?.rectValue)
-        #expect(from != to)
-        #expect(layer.contentsRect == to)
+        let values = try #require(animation.values as? [NSValue]).map(\.rectValue)
+        #expect(values.count == 3)
+        // The planned path ends exactly when the next photo has faded in: the full path is seen when on time.
+        let keyTimes = try #require(animation.keyTimes).map(\.doubleValue)
+        #expect(keyTimes.count == 3)
+        #expect(abs(keyTimes[1] - 21.5 / total) < 1e-9)
+        #expect(values[0] != values[1])
+        #expect(layer.contentsRect == values[2])
+    }
+
+    @Test func lateTailContinuesThePanAtTheSameSpeed() {
+        let start = CGRect(x: 0.0, y: 0.1, width: 0.8, height: 0.8)
+        let end = CGRect(x: 0.1, y: 0.1, width: 0.8, height: 0.8)
+        // 10 s path; 2 s more at the same speed moves 0.02 further right.
+        let tail = SlideshowController.lateTail(from: start, to: end, planned: 10, extra: 2)
+        #expect(abs(tail.minX - 0.12) < 1e-9)
+        #expect(tail.size == end.size)
+    }
+
+    @Test func lateTailStaysInsideThePhotoAndNeverZoomsOutPastThePlan() {
+        // Zooming out towards the edge: the tail holds the widest planned size and stays inside the unit rect.
+        let start = CGRect(x: 0.15, y: 0.15, width: 0.7, height: 0.7)
+        let end = CGRect(x: 0.1, y: 0.0, width: 0.9, height: 0.9)
+        let tail = SlideshowController.lateTail(from: start, to: end, planned: 5, extra: 3)
+        #expect(tail.width <= 0.9 + 1e-9)
+        #expect(tail.minX >= 0 && tail.maxX <= 1 + 1e-9)
+        #expect(tail.minY >= 0 && tail.maxY <= 1 + 1e-9)
+        // Zooming in fast: the tail zooms in at most 3% more than planned.
+        let zoomIn = SlideshowController.lateTail(
+            from: CGRect(x: 0, y: 0, width: 1, height: 1), to: CGRect(x: 0.2, y: 0.2, width: 0.6, height: 0.6),
+            planned: 2, extra: 3)
+        #expect(zoomIn.width >= 0.6 / 1.03 - 1e-9)
     }
 
     /// The fade is checked on its factory: on a layer outside any render tree (as in tests) Core Animation may

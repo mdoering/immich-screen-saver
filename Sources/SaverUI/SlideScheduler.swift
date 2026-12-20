@@ -40,6 +40,11 @@ public struct SlideScheduler: Sendable {
     /// (a slow download) keeps moving instead of freezing until the successor has faded in.
     public static let lateHeadroom: Double = 3
 
+    /// How long the planned Ken Burns path takes: the photo's time on screen plus the fade into the next one.
+    public var plannedMoveDuration: Double {
+        secondsPerPhoto + crossfade
+    }
+
     /// How long one photo's Ken Burns move lasts: it keeps moving while the next photo fades in over it, and
     /// for `lateHeadroom` more in case the next photo comes late.
     public var animationDuration: Double {
