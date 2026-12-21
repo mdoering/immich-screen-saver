@@ -1,6 +1,6 @@
 # Releasing
 
-How to turn the source into a signed, notarized `ImmichScreenSaver.saver` that other people can download from a GitHub release. This is a checklist for later: no release has been made yet. The archive step was checked with the ad hoc identity; the signing, notarization and stapling steps need a Developer ID certificate and have not been run.
+How to turn the source into a signed, notarized `ImmichScreenSaver.saver` that other people can download from a GitHub release. These steps were used for 0.1.0: Apple accepted the notarization without issues, and Gatekeeper reports `Notarized Developer ID`.
 
 Without these steps, a downloaded `.saver` is quarantined and Gatekeeper refuses it. Builds you make for yourself with `make install` need none of this.
 
@@ -47,7 +47,7 @@ Set the version first: `CFBundleShortVersionString` and `CFBundleVersion` in `Sa
 
 ```sh
 VERSION=0.1.0                       # matches the tag, without the leading v
-IDENTITY="Developer ID Application: Your Name (TEAMID)"
+IDENTITY="Developer ID Application: Your Name (TEAMID)"   # or its SHA-1 hash, if two certificates share the name
 TEAM="TEAMID"
 PROFILE="immich-saver-notary"
 OUT=build/release
@@ -59,9 +59,9 @@ make project
 xcodebuild archive \
     -project ImmichScreenSaver.xcodeproj -scheme ImmichScreenSaver -configuration Release \
     -archivePath "$OUT/ImmichScreenSaver.xcarchive" \
-    SKIP_INSTALL=NO INSTALL_PATH=/ScreenSavers \
-    CODE_SIGN_IDENTITY="$IDENTITY" DEVELOPMENT_TEAM="$TEAM" \
-    ENABLE_HARDENED_RUNTIME=YES OTHER_CODE_SIGN_FLAGS="--timestamp"
+    SKIP_INSTALL=NO INSTALL_PATH=/ScreenSavers
+#    The archive is signed ad hoc as in project.yml; step 2 signs it for real. (Passing CODE_SIGN_IDENTITY here
+#    works too, but fails when two certificates share the name.)
 
 SAVER="$OUT/ImmichScreenSaver.saver"
 cp -R "$OUT/ImmichScreenSaver.xcarchive/Products/ScreenSavers/ImmichScreenSaver.saver" "$SAVER"
@@ -84,9 +84,12 @@ ditto -c -k --keepParent "$SAVER" "$OUT/ImmichScreenSaver-$VERSION.zip"
 
 # 6. Check what Gatekeeper will say.
 spctl -a -vv -t install "$SAVER"
+xcrun stapler validate "$SAVER"
 ```
 
-`spctl` should print `accepted` with `source=Notarized Developer ID`. A `.saver` is a bundle, not an installer package or an app, so if `spctl` insists on a different `-t` type for your system, try `-t exec`; what matters is `Notarized Developer ID`. Also run `xcrun stapler validate "$SAVER"`.
+`spctl -t install` should print `accepted` with `source=Notarized Developer ID`. `-t exec` rejects a `.saver` ("does not seem to be an app"), which is expected: it only assesses apps. The notarization log (`xcrun notarytool log <id> --keychain-profile "$PROFILE"`) should show `"issues": null`.
+
+The release is universal (`arm64` and `x86_64`); check with `lipo -archs "$SAVER/Contents/MacOS/ImmichScreenSaver"`.
 
 Test the stapled bundle on a Mac that did not build it: download the zip from somewhere (so it gets the quarantine flag), unzip, double-click the `.saver` or copy it to `~/Library/Screen Savers/`, and run the first-run steps from the README.
 
