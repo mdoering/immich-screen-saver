@@ -2,7 +2,7 @@
 
 A native macOS screen saver that shows the photos of your self-hosted [Immich](https://immich.app) server, the way the built-in Photos screen saver shows your iCloud library.
 
-<!-- screenshot: add after first real run -->
+![A photo shown whole on black, with the info line and the country map in the corner](docs/screenshot.jpg)
 
 - Photos crossfade from one to the next. A photo with the screen's shape fills it with a slow Ken Burns zoom and pan; any other photo (portrait, 4:3, 3:2, panorama) is shown whole on black, growing gently until it fits the screen, so nothing is cut off.
 - Every display runs on its own, and the displays take turns: with two screens at 10 s per photo, one of them changes every 5 s.
