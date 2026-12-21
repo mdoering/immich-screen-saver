@@ -2,6 +2,8 @@
 
 A native macOS screen saver that shows the photos of your self-hosted [Immich](https://immich.app) server, the way the built-in Photos screen saver shows your iCloud library.
 
+**[⬇ Download the latest release](https://github.com/mdoering/immich-screen-saver/releases/latest)**: a signed and notarized `ImmichScreenSaver.saver` for macOS 26 or later, for Apple silicon and Intel Macs. Unzip it and double-click it to install, then see [First run](#first-run).
+
 ![A photo shown whole on black, with the info line and the country map in the corner](docs/screenshot.jpg)
 
 - Photos crossfade from one to the next. A photo with the screen's shape fills it with a slow Ken Burns zoom and pan; any other photo (portrait, 4:3, 3:2, panorama) is shown whole on black, growing gently until it fits the screen, so nothing is cut off.
@@ -28,11 +30,17 @@ In the Immich web UI, open **Account Settings > API Keys > New API Key** and tic
 | `asset.view` | downloading photo thumbnails and previews |
 | `asset.download` | downloading original files when a sharper image is needed |
 | `album.read` | listing your albums in Options and filtering by album |
-| `face.read` | face positions, so portrait photos are framed on the faces |
+| `face.read` | face positions, so photos that fill the screen keep the faces in view |
 
 The saver never writes anything to your server. If a permission is missing, Test Connection and the saver itself name it (for example "The API key is missing the "asset.view" permission."). A missing `face.read` is not fatal, photos just show without face-aware framing; `album.read` is only needed when you pick albums.
 
-## Build and install
+## Install
+
+Download `ImmichScreenSaver-<version>.zip` from the [latest release](https://github.com/mdoering/immich-screen-saver/releases/latest), unzip it and double-click `ImmichScreenSaver.saver`; macOS offers to install it for you, or copy it to `~/Library/Screen Savers/` yourself. The bundle is signed with a Developer ID and notarized by Apple, so it opens without a security warning. Then continue with [First run](#first-run).
+
+To update, install the new version the same way; it replaces the old one.
+
+## Build it yourself
 
 ```sh
 git clone https://github.com/mdoering/immich-screen-saver.git
